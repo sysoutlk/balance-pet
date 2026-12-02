@@ -13,6 +13,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -570,6 +571,7 @@ namespace BalancePet
           <Slider x:Name='OpacitySlider' Grid.Column='1' Style='{StaticResource Flat}' Minimum='0.4' Maximum='1'/>
           <TextBlock x:Name='OpacityVal' Grid.Column='2' Style='{StaticResource Val}' Text='100%'/>
         </Grid>
+        <CheckBox x:Name='PetTopmostChk' Style='{StaticResource Switch}' Content='始终置顶（不被其它窗口遮挡）' Margin='0,6,0,0'/>
         <Grid Margin='0,4,0,0'>
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width='56'/><ColumnDefinition Width='*'/><ColumnDefinition Width='46'/>
@@ -772,38 +774,17 @@ namespace BalancePet
         <WrapPanel>
           <CheckBox x:Name='WalkChk' Style='{StaticResource Switch}' Content='持续散步'
                     ToolTip='开启后会一直溜达（短歇后继续）；关闭后原地待着'/>
-          <CheckBox x:Name='SnapChk' Style='{StaticResource Switch}' Content='贴边'/>
-          <CheckBox x:Name='SnapAutoChk' Style='{StaticResource Switch}' Content='自动贴边'
-                    ToolTip='关闭后只有手动把桌宠拖到屏幕边缘才会贴边'/>
           <CheckBox x:Name='SleepChk' Style='{StaticResource Switch}' Content='作息'/>
           <CheckBox x:Name='CollideChk' Style='{StaticResource Switch}' Content='碰撞带动'/>
         </WrapPanel>
         <TextBlock FontSize='10' Foreground='__MUTED__' TextWrapping='Wrap' Margin='1,3,0,0'
                    Text='「持续散步」开启后会一直溜达，途中也会随机做动作；关闭后停在原地。'/>
         <DockPanel Margin='0,4,0,0'>
-          <CheckBox x:Name='EdgeHideChk' Style='{StaticResource Switch}' Content='边缘隐藏' Margin='0,0,10,0'/>
-          <TextBlock Style='{StaticResource Lbl}' Text='收起前等待'/>
-          <TextBox x:Name='EdgeDelayBox' Style='{StaticResource TxtBox}' Width='52' Margin='8,0,0,0'/>
-          <TextBlock Style='{StaticResource Lbl}' Text='秒' Margin='5,0,0,0'/>
+          <CheckBox x:Name='SleepIdleChk' Style='{StaticResource Switch}' Content='离开自动睡觉' Margin='0,0,10,0'/>
+          <TextBlock Style='{StaticResource Lbl}' Text='超过'/>
+          <TextBox x:Name='SleepIdleBox' Style='{StaticResource TxtBox}' Width='44' Margin='8,0,0,0'/>
+          <TextBlock Style='{StaticResource Lbl}' Text='分钟' Margin='5,0,0,0'/>
         </DockPanel>
-        <Grid Margin='0,4,0,0'>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width='56'/><ColumnDefinition Width='*'/><ColumnDefinition Width='46'/>
-          </Grid.ColumnDefinitions>
-          <TextBlock Style='{StaticResource Lbl}' Text='贴边露出'/>
-          <Slider x:Name='SliverSlider' Grid.Column='1' Style='{StaticResource Flat}' Minimum='0.05' Maximum='0.8'/>
-          <TextBlock x:Name='SliverVal' Grid.Column='2' Style='{StaticResource Val}' Text='32%'/>
-        </Grid>
-        <Grid Margin='0,4,0,0'>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width='56'/><ColumnDefinition Width='*'/><ColumnDefinition Width='46'/>
-          </Grid.ColumnDefinitions>
-          <TextBlock Style='{StaticResource Lbl}' Text='吸附距离'/>
-          <Slider x:Name='SnapDistanceSlider' Grid.Column='1' Style='{StaticResource Flat}' Minimum='8' Maximum='200'/>
-          <TextBlock x:Name='SnapDistanceVal' Grid.Column='2' Style='{StaticResource Val}' Text='56 px'/>
-        </Grid>
-        <TextBlock FontSize='10' Foreground='__MUTED__' TextWrapping='Wrap' Margin='1,3,0,0'
-                   Text='「自动贴边」关闭时，散步、动作和启动都不会吸边；只有手动拖到边缘松手才会贴边。'/>
         <Grid Margin='0,6,0,0'>
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width='56'/><ColumnDefinition Width='*'/><ColumnDefinition Width='46'/>
@@ -935,7 +916,7 @@ namespace BalancePet
               <ProgressBar.Template>
                 <ControlTemplate TargetType='ProgressBar'>
                   <Grid>
-                    <Border Background='{TemplateBinding Background}' CornerRadius='2'/>
+                    <Border x:Name='PART_Track' Background='{TemplateBinding Background}' CornerRadius='2'/>
                     <Border x:Name='PART_Indicator' HorizontalAlignment='Left' CornerRadius='2'
                             Background='{TemplateBinding Foreground}'/>
                   </Grid>
@@ -1082,8 +1063,6 @@ namespace BalancePet
             new NumericControlSpec("ActionPauseSlider", "ActionPauseVal", "动作间隔", 1),
             new NumericControlSpec("RigIntensitySlider", "RigIntensityVal", "动态强度", 0.05),
             new NumericControlSpec("RigFaceYSlider", "RigFaceYVal", "脸部高度", 0.01),
-            new NumericControlSpec("SliverSlider", "SliverVal", "贴边露出", 0.01),
-            new NumericControlSpec("SnapDistanceSlider", "SnapDistanceVal", "吸附距离", 4),
             new NumericControlSpec("SpeedSlider", "SpeedVal", "移动速度", 5),
             new NumericControlSpec("ClonePauseSlider", "ClonePauseVal", "分裂间隔", 10),
             new NumericControlSpec("CloneJitterSlider", "CloneJitterVal", "间隔随机", 5)
@@ -1196,13 +1175,12 @@ namespace BalancePet
             foreach (string name in new string[]
             {
                 "Header","TitleText","SubText","SaveSettingsBtn","SaveStateText","CheckUpdateBtn","UpdateVersionText","UpdateStatusText","UpdateProgressBar","UpdateNotesText","ActionGrid","ActionListHint","ActionListCard","ActionPoolCard","ActionPinCard","ActionPinChk","ActionPinHint","AutoActionsChk","ActionPreviewHost","ActionPreviewLabel","RolePanel","RoleLibrarySummary","RoleDirBtn","RigScopeHint","RigImageCard","RigRoleName","MeshRigChk","RigIntensitySlider","RigIntensityVal","RigFaceYSlider","RigFaceYVal","ScaleSlider","ScaleVal","ScaleAllBtn",
-                "OpacitySlider","OpacityVal","WalkChk","SnapChk","SnapAutoChk","SnapDistanceSlider","SnapDistanceVal","SleepChk","QuipsChk","CollideChk","SpeedSlider","SpeedVal",
+                "OpacitySlider","OpacityVal","PetTopmostChk","WalkChk","SleepChk","SleepIdleChk","SleepIdleBox","QuipsChk","CollideChk","SpeedSlider","SpeedVal",
                 "QuipImportBtn","QuipExportBtn","QuipStatus","PackImportBtn","PackStatus","RoleImportStatus",
                 "FpsSlider","FpsVal","IdleFpsSlider","IdleFpsVal",
                 "ActionPauseSlider","ActionPauseVal","ActionPoolIdlePanel","ActionPoolMovePanel","ActionPoolFxPanel","ActionPoolCount","ActionPoolAllBtn","ActionPoolNoneBtn","ActionDurationSlider","ActionDurationVal","ProviderList","UnsupportedPanel","RefreshBtn",
                 "PlanList","ProviderKeyList","PlanKeyList","ProxyRow","ProxyHint",
-                "RandomRoleChk","RoleEditBtn","RoleAddBtn","AnimMakeBtn","AnimMakeStatus","ProxyBox","EdgeHideChk","EdgeDelayBox","ProviderAlertList","PlanAlertList","AlertChk","BudgetChk","QuotaChk",
-                "SliverSlider","SliverVal",
+                "RandomRoleChk","RoleEditBtn","RoleAddBtn","AnimMakeBtn","AnimMakeStatus","ProxyBox","ProviderAlertList","PlanAlertList","AlertChk","BudgetChk","QuotaChk",
                 "ContentRoot","PageScroll","PageSource","Main","Nav","PreviewDock","PreviewDockTitle","PreviewVisualHost","PreviewSummaryHost","BubblePreviewCanvasHost","ActionPreviewCard",
                 "BubblePresetBtn","BubbleLayoutBtn","UiThemeDropBtn","ThemeDropBtn","WeatherCityBox","WeatherLocateBtn","WeatherChk","EffectDropBtn","FontDropBtn","NumberFontDropBtn","TrendRangeBtn","BubbleTrendChk","BubbleTailChk","BubbleSpeedSlider","BubbleSpeedVal",
                 "BubbleReverseChk","BubbleDepthSlider","BubbleDepthVal","BubbleFontSlider","BubbleFontVal",
@@ -1272,7 +1250,15 @@ namespace BalancePet
                 if (updating) return;
                 PetWindow target = ActivePet;
                 if (target == null && engine.Pets.Count > 0) target = engine.Pets[0];
-                if (target != null) target.SetScale(e.NewValue, true);
+                if (target != null)
+                {
+                    target.SetScale(e.NewValue, true);
+                    // SetScale 只写实时配置；草稿同步一份，否则点「保存设置」时
+                    // 草稿会把刚调好的每角色大小覆盖回去（重启后又变回旧尺寸）。
+                    string roleKey = string.IsNullOrEmpty(target.Role) ? "__mascot" : target.Role;
+                    cfg.Set("roleScales", roleKey, target.Scale);
+                    cfg.Set("", "scale", target.Scale);
+                }
                 else cfg.Set("", "scale", Math.Round(e.NewValue, 3));
                 ((TextBlock)ui["ScaleVal"]).Text = e.NewValue.ToString("0.00", CultureInfo.InvariantCulture) + "x";
                 cfg.Save();
@@ -1281,7 +1267,12 @@ namespace BalancePet
             ((Button)ui["ScaleAllBtn"]).Click += delegate
             {
                 double value = PetWindow.ClampScale(((Slider)ui["ScaleSlider"]).Value);
-                foreach (PetWindow pet in engine.Pets) pet.SetScale(value, true);
+                foreach (PetWindow pet in engine.Pets)
+                {
+                    pet.SetScale(value, true);
+                    string roleKey = string.IsNullOrEmpty(pet.Role) ? "__mascot" : pet.Role;
+                    cfg.Set("roleScales", roleKey, pet.Scale);
+                }
                 cfg.Set("", "scale", value);
                 ((TextBlock)ui["ScaleVal"]).Text = value.ToString("0.00", CultureInfo.InvariantCulture) + "x";
                 cfg.Save();
@@ -1295,6 +1286,18 @@ namespace BalancePet
                 ((TextBlock)ui["OpacityVal"]).Text = ((int)Math.Round(e.NewValue * 100)).ToString(CultureInfo.InvariantCulture) + "%";
                 cfg.Save();
             };
+            CheckBox petTopmostChk = (CheckBox)ui["PetTopmostChk"];
+            RoutedEventHandler petTopmostChanged = delegate
+            {
+                if (updating) return;
+                bool on = petTopmostChk.IsChecked == true;
+                cfg.SetAt("ui.petTopmost", on);
+                cfg.Save();
+                // 立即作用到所有桌宠/气泡，并同步写入实时配置（不必等「保存设置」）。
+                engine.SetPetTopmost(on);
+            };
+            petTopmostChk.Checked += petTopmostChanged;
+            petTopmostChk.Unchecked += petTopmostChanged;
             // 帧率上限 = 当前显示器的刷新率（滑块直接顶到设备极限，比屏幕快没意义）
             deviceHz = Native.RefreshRate();
             ((Slider)ui["FpsSlider"]).Maximum = Math.Max(30, deviceHz);
@@ -1339,8 +1342,6 @@ namespace BalancePet
             actionPin.Checked += delegate { SaveActionPin(true); };
             actionPin.Unchecked += delegate { SaveActionPin(false); };
             BindSwitch("WalkChk", "walk", "enabled");
-            BindSwitch("SnapChk", "snap", "enabled");
-            BindSwitch("SnapAutoChk", "snap", "auto");
             CheckBox rigChk = (CheckBox)ui["MeshRigChk"];
             RoutedEventHandler rigChanged = delegate
             {
@@ -1374,21 +1375,15 @@ namespace BalancePet
                 cfg.Save();
                 ((TextBlock)ui["RigFaceYVal"]).Text = e.NewValue.ToString("0.00", CultureInfo.InvariantCulture);
             };
-            ((Slider)ui["SnapDistanceSlider"]).ValueChanged += delegate(object sender, RoutedPropertyChangedEventArgs<double> e)
-            {
-                if (updating) return;
-                cfg.SetAt("snap.distancePx", Math.Round(e.NewValue));
-                cfg.Save();
-                UpdateLabel("SnapDistanceVal", Math.Round(e.NewValue), "0 px");
-            };
             BindSwitch("SleepChk", "sleep", "enabled");
+            BindSwitch("SleepIdleChk", "sleep", "idleEnabled");
+            BindNumberBox("SleepIdleBox", "sleep.idleMinutes");
             BindSwitch("QuipsChk", "alert", "quipsOn");
-            BindSwitch("CollideChk", "pets", "collide");
+            BindSwitch("CollideChk", "", "petsCollide");
             BindSwitch("AlertChk", "alert", "balanceWarn");
             BindSwitch("BudgetChk", "alert", "budgetWarn");
             BindSwitch("QuotaChk", "alert", "quotaWarn");
             BindSwitch("WeatherChk", "weather", "enabled");
-            BindSwitch("EdgeHideChk", "edgeHide", "enabled");
             BindSwitch("CloneAutoChk", "clones", "auto");
             BindSwitch("RandomRoleChk", "roles", "random");
             BindSwitch("BubbleTrendChk", "bubble", "trend");
@@ -1477,18 +1472,6 @@ namespace BalancePet
             ((Button)ui["RoleDirBtn"]).Click += delegate { OpenRoleDirectory(); };
             ((Button)ui["AnimMakeBtn"]).Click += delegate { MakeAnimDialog(); };
             ((Button)ui["PackImportBtn"]).Click += delegate { ImportPackDialog(); };
-            ((Slider)ui["SliverSlider"]).ValueChanged += delegate(object sender, RoutedPropertyChangedEventArgs<double> e)
-            {
-                if (updating) return;
-                cfg.SetAt("edgeHide.sliverRatio", Math.Round(e.NewValue, 2));
-                ((TextBlock)ui["SliverVal"]).Text = ((int)Math.Round(e.NewValue * 100)).ToString(CultureInfo.InvariantCulture) + "%";
-                cfg.Save();
-                // 已经收起来的桌宠立刻按新比例重新收一次，改完马上能看到
-                foreach (PetWindow pet in engine.Pets)
-                {
-                    if (pet.EdgeHidden) pet.StartEdgeSlide(true);
-                }
-            };
             BindSwitch("BubbleReverseChk", "bubble", "effectReverse");
             previewTimer.Interval = TimeSpan.FromMilliseconds(110);
             previewTimer.Tick += delegate
@@ -1500,7 +1483,6 @@ namespace BalancePet
                 ApplyPreviewBrush();
             };
             previewTimer.Start();
-            BindNumberBox("EdgeDelayBox", "edgeHide.delaySec");
             BindNumberBox("CloneMaxBox", "clones.max");
             ((Slider)ui["ClonePauseSlider"]).ValueChanged += delegate(object sender, RoutedPropertyChangedEventArgs<double> e)
             {
@@ -1963,10 +1945,6 @@ namespace BalancePet
             {
                 if (updating) return;
                 cfg.Set(section, key, box.IsChecked == true);
-                if (section == "snap" && box.IsChecked == true)
-                {
-                    foreach (PetWindow pet in engine.Pets) pet.Snap();
-                }
                 cfg.Save();
                 if (section == "bubble") engine.RefreshBubblePresentation();
                 RefreshControlAvailability();
@@ -2420,10 +2398,6 @@ namespace BalancePet
                 pet.LastActionKey = "";
                 if (enabled)
                 {
-                    pet.Untuck();
-                    pet.EdgeSide = "";
-                    pet.EdgeHidden = false;
-                    pet.EdgeHideAt = DateTime.MaxValue;
                     if (pet.Mode == "walk") pet.SetIdle();
                     pet.NextWalkAt = DateTime.MaxValue;
                     pet.NextActionAt = now;
@@ -4824,6 +4798,28 @@ namespace BalancePet
             }
         }
 
+        /// <summary>设置面板本身也是置顶窗口：重新声明一次，保证它压在桌宠/气泡上面。</summary>
+        public void ReassertTopmost()
+        {
+            if (root == null || root.Visibility != Visibility.Visible) return;
+            IntPtr handle = new WindowInteropHelper(root).Handle;
+            if (handle == IntPtr.Zero) return;
+            Native.SetWindowPos(handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+        }
+
+        /// <summary>
+        /// 快捷面板直接改了实时配置：把同样的值同步进草稿并刷新「已保存」快照，
+        /// 避免之后打开全量设置再保存时把快捷调整覆盖回旧值。
+        /// </summary>
+        public void SyncFromLive(string section, string key, object value)
+        {
+            if (cfg == null) return;
+            cfg.Set(section, key, value);
+            savedConfigSnapshot = liveCfg.SerializeSnapshot();
+            cfg.Save();
+        }
+
         public void HidePanel()
         {
             if (root != null)
@@ -4856,17 +4852,16 @@ namespace BalancePet
                 SyncBubbleSlider("ActionDurationSlider", "ActionDurationVal", cfg.GetNumberAt("actions.durationScale", 1), "0.0x");
                 ((CheckBox)ui["AutoActionsChk"]).IsChecked = cfg.GetFlag("actions", "enabled", true);
                 ((CheckBox)ui["WalkChk"]).IsChecked = cfg.GetFlag("walk", "enabled", true);
-                ((CheckBox)ui["SnapChk"]).IsChecked = cfg.GetFlag("snap", "enabled", true);
-                ((CheckBox)ui["SnapAutoChk"]).IsChecked = cfg.GetFlag("snap", "auto", false);
-                SyncBubbleSlider("SnapDistanceSlider", "SnapDistanceVal", cfg.GetNumberAt("snap.distancePx", 56), "0 px");
                 ((CheckBox)ui["SleepChk"]).IsChecked = cfg.GetFlag("sleep", "enabled", true);
+                ((CheckBox)ui["SleepIdleChk"]).IsChecked = cfg.GetFlag("sleep", "idleEnabled", true);
+                ((TextBox)ui["SleepIdleBox"]).Text = cfg.GetNumberAt("sleep.idleMinutes", 10).ToString("0.#", CultureInfo.InvariantCulture);
                 ((CheckBox)ui["QuipsChk"]).IsChecked = cfg.GetFlag("alert", "quipsOn", true);
-                ((CheckBox)ui["CollideChk"]).IsChecked = cfg.GetFlagAt("pets.collide", true);
+                ((CheckBox)ui["CollideChk"]).IsChecked = cfg.GetFlagAt("petsCollide", true);
+                ((CheckBox)ui["PetTopmostChk"]).IsChecked = cfg.GetFlagAt("ui.petTopmost", true);
                 ((CheckBox)ui["AlertChk"]).IsChecked = cfg.GetFlag("alert", "balanceWarn", true);
                 ((CheckBox)ui["BudgetChk"]).IsChecked = cfg.GetFlag("alert", "budgetWarn", true);
                 ((CheckBox)ui["QuotaChk"]).IsChecked = cfg.GetFlag("alert", "quotaWarn", true);
                 ((CheckBox)ui["WeatherChk"]).IsChecked = cfg.GetFlag("weather", "enabled", true);
-                ((CheckBox)ui["EdgeHideChk"]).IsChecked = cfg.GetFlag("edgeHide", "enabled", true);
                 ((CheckBox)ui["CloneAutoChk"]).IsChecked = cfg.GetFlagAt("clones.auto", true);
                 ((CheckBox)ui["RandomRoleChk"]).IsChecked = cfg.GetFlagAt("roles.random", true);
                 RefreshRigScope();
@@ -4958,13 +4953,11 @@ namespace BalancePet
                     Math.Min(cfg.GetNumberAt("frames.activePerSecond", 25), fpsCap), "0 fps");
                 SyncBubbleSlider("IdleFpsSlider", "IdleFpsVal",
                     Math.Min(cfg.GetNumberAt("frames.idlePerSecond", 4), fpsCap), "0 fps");
-                SyncBubbleSlider("SliverSlider", "SliverVal", cfg.GetNumberAt("edgeHide.sliverRatio", 0.32), "0%");
                 MarkPalette("Color1Panel", cfg.GetStringAt("bubble.color1", "#4B6BFB"));
                 MarkMixPalette();
                 UpdatePreview();
             RefreshActionPreviewVisual();
                 BuildAlertRows();
-                ((TextBox)ui["EdgeDelayBox"]).Text = cfg.GetNumberAt("edgeHide.delaySec", 10).ToString("0.#", CultureInfo.InvariantCulture);
                 ((TextBox)ui["CloneMaxBox"]).Text = engine.ConfiguredCloneCap().ToString(CultureInfo.InvariantCulture);
                 int clonePause = (int)cfg.GetNumberAt("clones.pauseMinSec", 60);
                 ((Slider)ui["ClonePauseSlider"]).Value = Math.Max(10, Math.Min(600, clonePause));
@@ -6751,9 +6744,8 @@ namespace BalancePet
             if (root == null || !ui.ContainsKey("AutoActionsChk")) return;
             bool autoActions = ((CheckBox)ui["AutoActionsChk"]).IsChecked == true;
             bool walk = ((CheckBox)ui["WalkChk"]).IsChecked == true;
-            bool snap = ((CheckBox)ui["SnapChk"]).IsChecked == true;
-            bool edgeHide = ((CheckBox)ui["EdgeHideChk"]).IsChecked == true;
             bool cloneAuto = ((CheckBox)ui["CloneAutoChk"]).IsChecked == true;
+            bool sleepIdle = ((CheckBox)ui["SleepIdleChk"]).IsChecked == true;
             bool quips = ((CheckBox)ui["QuipsChk"]).IsChecked == true;
             bool weather = ((CheckBox)ui["WeatherChk"]).IsChecked == true;
             bool effect = !string.Equals(cfg.GetString("bubble", "effect", "off"),
@@ -6764,10 +6756,7 @@ namespace BalancePet
             SetNumericEnabled("ActionPauseSlider", autoActions);
             ((Border)ui["ActionPoolCard"]).IsEnabled = autoActions;
             SetNumericEnabled("SpeedSlider", walk);
-            ((CheckBox)ui["SnapAutoChk"]).IsEnabled = snap;
-            SetNumericEnabled("SnapDistanceSlider", snap);
-            ((TextBox)ui["EdgeDelayBox"]).IsEnabled = edgeHide;
-            SetNumericEnabled("SliverSlider", edgeHide);
+            ((TextBox)ui["SleepIdleBox"]).IsEnabled = sleepIdle;
             ((CheckBox)ui["CloneCycleChk"]).IsEnabled = cloneAuto;
             SetNumericEnabled("ClonePauseSlider", cloneAuto);
             SetNumericEnabled("CloneJitterSlider", cloneAuto);
@@ -7262,9 +7251,6 @@ namespace BalancePet
                 AddPreviewLine(panel, "行走",
                     cfg.GetFlag("walk", "enabled", true) ? "开启" : "关闭",
                     cfg.GetFlag("walk", "enabled", true) ? cOk : cMuted);
-                AddPreviewLine(panel, "自动贴边",
-                    cfg.GetFlag("snap", "auto", false) ? "开启" : "关闭",
-                    cfg.GetFlag("snap", "auto", false) ? cOk : cMuted);
                 AddPreviewLine(panel, "作息",
                     cfg.GetFlag("sleep", "enabled", true) ? "开启" : "关闭",
                     cfg.GetFlag("sleep", "enabled", true) ? cOk : cMuted);

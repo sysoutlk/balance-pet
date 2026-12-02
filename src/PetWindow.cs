@@ -1,5 +1,5 @@
 // The pet itself: a transparent, always-on-top, non-activating window that walks,
-// snaps to screen edges, can be thrown with the mouse and performs little actions.
+// can be minimized to a small face badge and performs little actions.
 //
 // The visual is either a user-supplied character image from roles\ or the built-in
 // vector mascot, both animated through the same transform group.
@@ -13,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Ellipse = System.Windows.Shapes.Ellipse;
 
 namespace BalancePet
 {
@@ -30,6 +31,7 @@ namespace BalancePet
         private readonly TransformGroup group = new TransformGroup();
         private FrameworkElement visual;
         private Grid host;
+        private BitmapSource hitSource;      // 用来计算可见碰撞盒的首帧/静态图
         private Canvas propLayer;           // 装扮层（帽子等挂件，画在角色上面）
         private Image propImage;            // 当前挂件
         private string propLoaded = "";     // 已加载的挂件路径，避免反复解码
@@ -55,16 +57,11 @@ namespace BalancePet
         public readonly ScaleTransform Flip = new ScaleTransform(1, 1);
         public readonly ScaleTransform Squash = new ScaleTransform(1, 1);
         public readonly RotateTransform Spin = new RotateTransform(0);
-        // 贴边专用：朝墙倾一点 + 挤压时鼓一下再落回（和动作动画用的那几组互不打扰）
-        public readonly ScaleTransform TuckShape = new ScaleTransform(1, 1);
-        public readonly RotateTransform TuckSpin = new RotateTransform(0);
-        private double tuckTurn;            // 贴边时翻转的角度（让头朝屏幕里）
-        private double tuckProgress;        // 翻转进度（缓入缓出后的 t）
-        private double tuckWobble;          // 落位后的回弹
-        private double tuckWriggle;         // 收着的时候偶尔扭一下
-        private double tuckIdleClock;
-        private double nextWriggle;
-        public double TuckOffset;           // 贴边时的位移小动作（正值 = 更深地缩进边缘）
+        public Rect HitBox = new Rect(0, 0, 1, 1); // 可见包围盒（相对窗口 0..1）
+        public DateTime LastBumpAt = DateTime.MinValue;
+        public bool Minimized;
+        private Ellipse minimizedBadge;
+        private const double MinimizedSize = 64;
 
         public string Role = "";
         public int Slot;                    // 0 = main pet, 1..N = clone slots
@@ -94,14 +91,6 @@ namespace BalancePet
         public DateTime ActionUntil = DateTime.MinValue;
         public double ActionOriginX;
         public int PageIndex;
-        public string EdgeSide = "";
-        public bool EdgeHidden;
-        public DateTime EdgeHideAt = DateTime.MaxValue;
-        public double EdgeShownX;
-        public double EdgeShownY;
-        public double Tuck;                 // 0 = fully out, 1 = squeezed against the edge
-        public double TargetTuck;
-        public bool Dropped;                // the user just let go of the pet
         public IntPtr Handle = IntPtr.Zero;
 
         private int appliedX = int.MinValue;
@@ -131,7 +120,8 @@ namespace BalancePet
             // A 1/255 alpha background keeps the whole sprite rectangle hit-testable, so
             // clicks and drags also work on the transparent margins of the artwork.
             Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
-            Topmost = true;
+            // 置顶由 ui.petTopmost 控制；真实效果还要靠引擎定时重新声明（见 ReassertTopmost）。
+            Topmost = config.GetFlagAt("ui.petTopmost", true);
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
@@ -142,8 +132,6 @@ namespace BalancePet
             group.Children.Add(Squash);
             group.Children.Add(Flip);
             group.Children.Add(Bob);
-            group.Children.Add(TuckShape);
-            group.Children.Add(TuckSpin);
 
             UseMascot();
 
@@ -154,7 +142,6 @@ namespace BalancePet
             MouseDoubleClick += OnDoubleClick;
             MouseRightButtonUp += OnRightClick;
             MouseWheel += OnWheel;
-            MouseEnter += OnMouseEnter;
             LocationChanged += OnLocationChanged;
         }
 
@@ -180,6 +167,26 @@ namespace BalancePet
             emotionVisual = null;
             Content = host;
             RefreshProp();
+            RefreshHitBox();
+            if (Minimized)
+            {
+                // 换角色/重载视觉树后旧头像仍挂在旧 host 上，重新建一个再挂到新树。
+                minimizedBadge = null;
+                ApplyMinimizedVisual();
+            }
+        }
+
+        /// <summary>重新计算可见包围盒：有静态图/首帧就用 alpha 包围盒，否则回退整窗。</summary>
+        private void RefreshHitBox()
+        {
+            BitmapSource source = hitSource;
+            if (source == null && packDirector != null) source = packDirector.CurrentFrame;
+            if (source == null)
+            {
+                Image image = visual as Image;
+                if (image != null) source = image.Source as BitmapSource;
+            }
+            HitBox = source == null ? new Rect(0, 0, 1, 1) : AlphaBounds.Of(source);
         }
 
         /// <summary>装扮层：按角色盒子的相对坐标把帽子之类的挂件摆上去（留空 = 不戴）。</summary>
@@ -240,6 +247,7 @@ namespace BalancePet
             BaseHeight = Mascot.BaseHeight;
             animation = null;
             whale = new WhaleAnimator();
+            hitSource = null;
             AttachVisual(whale.Root);
         }
 
@@ -265,6 +273,7 @@ namespace BalancePet
                         animState = "idle";
                         packDirector = director;
                         this.pack = pack;
+                        hitSource = director.CurrentFrame;
                         AttachVisual(director.Visual);
                         ResizePet();
                         return true;
@@ -316,6 +325,7 @@ namespace BalancePet
                 animState = "idle";
                 packDirector = null;
                 pack = null;
+                hitSource = first;
                 AttachVisual(view);
                 ResizePet();
                 return true;
@@ -345,8 +355,25 @@ namespace BalancePet
         {
             if (!cfg.GetFlagAt("fx.enabled", true)) return;
             if (fx == null) fx = new FxLayer();
+            fx.Topmost = Topmost;
             fx.Follow(X, Y, Width, Height);
             fx.Start(kind, seconds, dx, dy);
+        }
+
+        /// <summary>把窗口重新声明为置顶。Windows 的置顶窗口按激活顺序排队，
+        /// 别的置顶程序一激活就会盖住我们，定时重声明能把桌宠拎回最上层。</summary>
+        public void ReassertTopmost()
+        {
+            if (!Topmost || Handle == IntPtr.Zero) return;
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+        }
+
+        /// <summary>切换置顶状态（设置页「始终置顶」），特效窗跟着一起切换。</summary>
+        public void SetTopmost(bool topmost)
+        {
+            Topmost = topmost;
+            if (fx != null) fx.Topmost = topmost;
         }
 
         public bool FxBusy
@@ -356,6 +383,24 @@ namespace BalancePet
 
         public bool IsPetPack { get { return pack != null; } }
         public bool UsesPackActions { get { return pack != null && pack.HasActions; } }
+
+        /// <summary>
+        /// 可见碰撞盒（窗口坐标）。窗口本身是透明的，整窗矩形会让两只宠物在还没
+        /// 碰到时就互相推开，所以碰撞一律走这里的 alpha 包围盒；镜像时左右翻转。
+        /// </summary>
+        public Rect HitRect
+        {
+            get
+            {
+                double x = HitBox.X;
+                if (Facing < 0) x = 1 - HitBox.X - HitBox.Width;
+                return new Rect(
+                    X + x * Width,
+                    Y + HitBox.Y * Height,
+                    HitBox.Width * Width,
+                    HitBox.Height * Height);
+            }
+        }
 
         public bool HasPackState(string state)
         {
@@ -377,6 +422,12 @@ namespace BalancePet
             return result;
         }
 
+        /// <summary>宠物包里的全部动作键（不受自动动作池限制，供动作固定下拉使用）。</summary>
+        public List<string> PackActionKeys()
+        {
+            return pack == null ? new List<string>() : pack.ActionKeys();
+        }
+
         public string PickPackAction(bool walking)
         {
             if (pack == null || !pack.HasActions) return "";
@@ -396,6 +447,17 @@ namespace BalancePet
         {
             PackAction item = pack == null ? null : pack.Action(action);
             return item != null && item.Walking;
+        }
+
+        /// <summary>动作的显示名：宠物包用自己的标签，内置角色用引擎的中文动作名。</summary>
+        public string ActionLabel(string key)
+        {
+            if (pack != null)
+            {
+                PackAction item = pack.Action(key);
+                if (item != null && !string.IsNullOrEmpty(item.Label)) return item.Label;
+            }
+            return Engine.ActionName(key);
         }
 
         /// <summary>Selects the animation state (idle / walk / one action key / sleep ...).</summary>
@@ -430,7 +492,6 @@ namespace BalancePet
         {
             animTime += dt;
             UpdateFx(dt);
-            UpdateTuckMotion(dt);
             UpdateEmotion(dt);
             if (packDirector != null)
             {
@@ -445,7 +506,7 @@ namespace BalancePet
             }
             if (meshView != null)
             {
-                meshView.Update(dt, animState, Sleeping, Tuck, EdgeSide);
+                meshView.Update(dt, animState, Sleeping, 0, "");
                 return;
             }
             if (whale != null)
@@ -509,7 +570,7 @@ namespace BalancePet
                 ClearEmotion();
                 return;
             }
-            emotionLayer.Visibility = Tuck > 0.05 ? Visibility.Collapsed : Visibility.Visible;
+            emotionLayer.Visibility = Visibility.Visible;
             double alpha = Math.Min(1.0, remain / 0.35);
             emotionVisual.Opacity = alpha;
             if (emotionFloat != null) emotionFloat.Y = Math.Sin(emotionClock * 3.2) * 2.0;
@@ -579,11 +640,17 @@ namespace BalancePet
 
         public void ResizePet()
         {
+            if (Minimized)
+            {
+                Width = MinimizedSize;
+                Height = MinimizedSize;
+                ApplyMinimizedVisual();
+                return;
+            }
             Width = Math.Max(40, Math.Round(BaseWidth * Scale));
             Height = Math.Max(40, Math.Round(BaseHeight * Scale));
             ApplyPropLayout();
             Opacity = cfg.GetNumber("", "opacity", 1.0);
-            ApplyTuck(Tuck);
             Left = Math.Round(X, 1);
             Top = Math.Round(Y, 1);
             appliedX = (int)Math.Round(X);
@@ -594,6 +661,146 @@ namespace BalancePet
         {
             if (double.IsNaN(value) || double.IsInfinity(value)) value = 1.0;
             return Math.Max(0.4, Math.Min(2.6, Math.Round(value, 3)));
+        }
+
+        /// <summary>最小化：收成一个头像小圆标，停在当前中心位置；点击再展开。</summary>
+        public void Minimize()
+        {
+            if (Minimized) return;
+            double cx = X + Width / 2;
+            double cy = Y + Height / 2;
+            Mode = "idle";
+            Action = "";
+            LastActionKey = "";
+            ActionStart = DateTime.MinValue;
+            ActionUntil = DateTime.MinValue;
+            packOverride = "";
+            packOverrideUntil = DateTime.MinValue;
+            SpeedFactor = 1.0;
+            VelocityX = 0;
+            VelocityY = 0;
+            Spin.Angle = 0;
+            Squash.ScaleX = 1;
+            Squash.ScaleY = 1;
+            Bob.X = 0;
+            Bob.Y = 0;
+            if (fx != null) fx.Stop();
+            ClearEmotion();
+            Minimized = true;
+            Width = MinimizedSize;
+            Height = MinimizedSize;
+            X = cx - MinimizedSize / 2;
+            Y = cy - MinimizedSize / 2;
+            ClampMinimized();
+            ApplyMinimizedVisual();
+            ApplyPosition();
+        }
+
+        /// <summary>展开最小化头像，保持头像中心不跳。</summary>
+        public void Expand()
+        {
+            if (!Minimized) return;
+            double cx = X + Width / 2;
+            double cy = Y + Height / 2;
+            Minimized = false;
+            if (minimizedBadge != null) minimizedBadge.Visibility = Visibility.Collapsed;
+            if (visual != null) visual.Visibility = Visibility.Visible;
+            if (propLayer != null) propLayer.Visibility = Visibility.Visible;
+            if (emotionLayer != null) emotionLayer.Visibility = Visibility.Visible;
+            ResizePet();
+            X = cx - Width / 2;
+            Y = cy - Height / 2;
+            Place(X, Y);
+            SetIdle();
+        }
+
+        private void ClampMinimized()
+        {
+            ScreenArea area = ScreenArea.ForPoint(X + Width / 2, Y + Height / 2);
+            X = Math.Max(area.Left, Math.Min(area.Right - Width, X));
+            Y = Math.Max(area.Top, Math.Min(area.Bottom - Height, Y));
+        }
+
+        private void ApplyMinimizedVisual()
+        {
+            if (host == null) return;
+            BitmapSource face = BuildMinimizedBitmap();
+            if (visual != null) visual.Visibility = Visibility.Collapsed;
+            if (propLayer != null) propLayer.Visibility = Visibility.Collapsed;
+            if (emotionLayer != null) emotionLayer.Visibility = Visibility.Collapsed;
+            if (minimizedBadge == null)
+            {
+                minimizedBadge = new Ellipse();
+                minimizedBadge.Width = MinimizedSize;
+                minimizedBadge.Height = MinimizedSize;
+                minimizedBadge.HorizontalAlignment = HorizontalAlignment.Center;
+                minimizedBadge.VerticalAlignment = VerticalAlignment.Center;
+                minimizedBadge.IsHitTestVisible = false;
+                minimizedBadge.Stroke = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255));
+                minimizedBadge.StrokeThickness = 1.5;
+            }
+            if (face != null)
+            {
+                ImageBrush brush = new ImageBrush(face);
+                brush.Stretch = Stretch.UniformToFill;
+                minimizedBadge.Fill = brush;
+            }
+            else
+            {
+                minimizedBadge.Fill = new SolidColorBrush(Color.FromRgb(0x4B, 0x6B, 0xFB));
+            }
+            if (!host.Children.Contains(minimizedBadge)) host.Children.Add(minimizedBadge);
+            minimizedBadge.Visibility = Visibility.Visible;
+            Width = MinimizedSize;
+            Height = MinimizedSize;
+        }
+
+        /// <summary>取当前帧的上半身方形裁切，作为最小化头像。</summary>
+        private BitmapSource BuildMinimizedBitmap()
+        {
+            BitmapSource source = null;
+            if (packDirector != null) source = packDirector.CurrentFrame;
+            if (source == null) source = hitSource;
+            if (source == null)
+            {
+                Image image = visual as Image;
+                if (image != null) source = image.Source as BitmapSource;
+            }
+            if (source == null && visual != null)
+            {
+                try
+                {
+                    int w = (int)Math.Ceiling(Math.Max(1, visual.ActualWidth));
+                    int h = (int)Math.Ceiling(Math.Max(1, visual.ActualHeight));
+                    if (w > 1 && h > 1)
+                    {
+                        RenderTargetBitmap bitmap = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+                        bitmap.Render(visual);
+                        source = bitmap;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            if (source == null) return null;
+            int sw = source.PixelWidth;
+            int sh = source.PixelHeight;
+            if (sw <= 0 || sh <= 0) return null;
+            Rect box = HitBox;
+            int cw = Math.Max(1, (int)Math.Round(box.Width * sw));
+            int ch = Math.Max(1, (int)Math.Round(box.Height * sh));
+            int side = Math.Min(cw, ch);
+            if (side > sw) side = sw;
+            if (side > sh) side = sh;
+            if (side <= 0) return null;
+            int left = (int)Math.Round((box.X + box.Width / 2) * sw) - side / 2;
+            int top = (int)Math.Round(box.Y * sh);
+            if (left < 0) left = 0;
+            if (top < 0) top = 0;
+            if (left + side > sw) left = sw - side;
+            if (top + side > sh) top = sh - side;
+            return new CroppedBitmap(source, new Int32Rect(left, top, side, side));
         }
 
         private double RoleScale(string role)
@@ -610,108 +817,6 @@ namespace BalancePet
             Scale = ClampScale(value);
             if (remember) cfg.Set("roleScales", string.IsNullOrEmpty(Role) ? "__mascot" : Role, Scale);
             ResizePet();
-        }
-
-        /// <summary>
-        /// 贴边：整只滑到屏幕外面去，只在屏幕边上留一小条，**不做任何压缩变形**。
-        /// 关键在于"不管贴哪条边，露出来的都是头"：贴左右边时把角色侧躺 90°滑出去，
-        /// 贴上边时倒过来 180°，贴下边保持原样——这样留在边上的那一条永远是头/上半身。
-        /// t = 0 完全露出，t = 1 完全收进去；位置由引擎的 UpdateEdgeSlide 插值，
-        /// 外加落位回弹/呼吸（TuckOffset，只有位移没有形变）。
-        /// </summary>
-        public void ApplyTuck(double t)
-        {
-            if (t < 0) t = 0;
-            if (t > 1) t = 1;
-            Tuck = t;
-            double baseW = Math.Max(40, Math.Round(BaseWidth * Scale));
-            double baseH = Math.Max(40, Math.Round(BaseHeight * Scale));
-            // 头朝向屏幕里：左边 +90°（头朝右）、右边 -90°（头朝左）、上边 180°（头朝下）
-            if (EdgeSide == "left") tuckTurn = 90;
-            else if (EdgeSide == "right") tuckTurn = -90;
-            else if (EdgeSide == "top") tuckTurn = 180;
-            else tuckTurn = 0;
-            tuckProgress = t * t * (3 - 2 * t);   // 缓入缓出，翻转不愣
-            if (visual != null)
-            {
-                // 角色按原始长宽渲染（不拉伸），旋转后由窗口包住
-                visual.Width = baseW;
-                visual.Height = baseH;
-            }
-            bool sideways = EdgeSide == "left" || EdgeSide == "right";
-            Width = sideways ? baseH : baseW;
-            Height = sideways ? baseW : baseH;
-            if (host != null)
-            {
-                host.Width = Width;
-                host.Height = Height;
-            }
-            if (propLayer != null)
-            {
-                // 贴边过程中把装扮层收起来（不然帽子会孤零零飘着）
-                propLayer.Visibility = t > 0.05 ? Visibility.Collapsed : Visibility.Visible;
-            }
-            UpdateTuckLook();
-            Left = Math.Round(X, 1);
-            Top = Math.Round(Y, 1);
-            appliedX = (int)Math.Round(X);
-            appliedY = (int)Math.Round(Y);
-        }
-
-        /// <summary>贴边只有"转身 + 位移"：把翻转到当前进度，形变一律复位。</summary>
-        private void UpdateTuckLook()
-        {
-            TuckShape.ScaleX = 1;
-            TuckShape.ScaleY = 1;
-            TuckSpin.Angle = tuckTurn * tuckProgress;
-        }
-
-        /// <summary>
-        /// 贴着边时的小动作，全部用位移表达（不动形变）：
-        /// 收进去的一瞬间冲过头再回弹；收好之后每隔几秒往屏幕外/里轻轻探一下（呼吸感）。
-        /// </summary>
-        private void UpdateTuckMotion(double dt)
-        {
-            bool tucked = Tuck > 0.001 || tuckWobble > 0;
-            if (!tucked) return;
-            tuckIdleClock += dt;
-            if (tuckWobble > 0)
-            {
-                tuckWobble -= dt;
-                if (tuckWobble < 0) tuckWobble = 0;
-            }
-            if (tuckWriggle > 0)
-            {
-                tuckWriggle -= dt;
-                if (tuckWriggle < 0) tuckWriggle = 0;
-            }
-            if (Tuck > 0.999 && tuckWobble <= 0 && tuckWriggle <= 0 && tuckIdleClock >= nextWriggle)
-            {
-                tuckWriggle = 0.9;                                  // 收着的时候隔几秒探一下头
-                nextWriggle = tuckIdleClock + 5 + Program.Rng.NextDouble() * 6;
-            }
-            // 全部换算成"往屏幕里/外挪多少像素"：正值 = 更深地缩进边缘
-            double offset = 0;
-            if (tuckWobble > 0) offset -= Math.Sin((0.55 - tuckWobble) * 30) * tuckWobble * 16;
-            if (tuckWriggle > 0) offset += Math.Sin((0.9 - tuckWriggle) * 16) * tuckWriggle * 6;
-            if (Tuck > 0.999 && tuckWobble <= 0) offset += Math.Sin(tuckIdleClock * 2.1) * 2.2;
-            TuckOffset = offset;
-            // 回弹/探头时轻轻晃一下角度（仍然是"转身"，不是拉扁）
-            TuckSpin.Angle = tuckTurn * tuckProgress
-                + (tuckWobble > 0 ? Math.Sin((0.55 - tuckWobble) * 30) * tuckWobble * 4 : 0)
-                + (tuckWriggle > 0 ? Math.Sin((0.9 - tuckWriggle) * 16) * tuckWriggle * 2.5 : 0);
-        }
-
-        /// <summary>贴边落位/弹出时的收尾：回弹一下，收进去时再喷一小团灰（有特效层才喷）。</summary>
-        public void OnTuckSettled(bool hidden)
-        {
-            tuckIdleClock = 0;
-            nextWriggle = 4.5 + Program.Rng.NextDouble() * 5;
-            tuckWobble = hidden ? 0.55 : 0.4;
-            if (!hidden) return;
-            double dx = EdgeSide == "left" ? -Width * 0.45 : (EdgeSide == "right" ? Width * 0.45 : 0);
-            double dy = EdgeSide == "top" ? -Height * 0.45 : (EdgeSide == "bottom" ? Height * 0.45 : 0);
-            PlayFx("puff", 0.45, dx, dy);
         }
 
         public void Place(double x, double y)
@@ -766,29 +871,37 @@ namespace BalancePet
             }
         }
 
+        /// <summary>立刻停掉当前动作/特效/姿态，用于最小化和专注模式。</summary>
+        public void StopCurrentAction()
+        {
+            Action = "";
+            LastActionKey = "";
+            ActionStart = DateTime.MinValue;
+            ActionUntil = DateTime.MinValue;
+            packOverride = "";
+            packOverrideUntil = DateTime.MinValue;
+            Spin.Angle = 0;
+            Squash.ScaleX = 1;
+            Squash.ScaleY = 1;
+            Bob.X = 0;
+            Bob.Y = 0;
+            if (fx != null) fx.Stop();
+        }
+
         public void SetIdle()
         {
-            SetIdle(true);
+            SetIdleCore();
         }
 
-        /// <summary>被扔出去/被撞飞的收尾：就地停下，不吸附边缘（不然扔起来的乐趣全被吸走了）。</summary>
+        /// <summary>被扔出去/被撞飞的收尾：就地停下。</summary>
         public void SetIdleAfterThrow()
         {
-            SetIdle(false);
+            SetIdleCore();
         }
 
-        private void SetIdle(bool allowSnap)
+        private void SetIdleCore()
         {
             Mode = "idle";
-            // 拖离边缘后彻底解除贴边并恢复姿态；仍贴在边缘时保持收起状态。
-            if (Tuck != 0 && !IsAgainstOwnEdge())
-            {
-                TargetTuck = 0;
-                ApplyTuck(0);
-                EdgeSide = "";
-                EdgeHideAt = DateTime.MaxValue;
-                EdgeHidden = false;
-            }
             Bob.Y = 0;
             DateTime now = DateTime.UtcNow;
             if (!string.IsNullOrEmpty(PinnedActionKey()))
@@ -805,112 +918,12 @@ namespace BalancePet
                 double actionWait = ActionTiming.PauseSeconds(cfg);
                 NextActionAt = now.AddSeconds(actionWait);
             }
-            // 手动拖拽由 SetIdleAfterDrag() 强制执行吸附；其它路径只有打开
-            // 「自动贴边」时才会在靠近边缘后吸附。
-            if (allowSnap
-                && string.IsNullOrEmpty(PinnedActionKey())
-                && cfg.GetFlag("snap", "enabled", true)
-                && cfg.GetFlag("snap", "auto", false)) Snap();
         }
 
-        /// <summary>用户手动把桌宠拖到边缘后松手：无论「自动贴边」开关如何，都执行吸附。</summary>
+        /// <summary>拖放结束：停在用户放下的位置。</summary>
         public void SetIdleAfterDrag()
         {
-            SetIdle(false);
-            if (cfg.GetFlag("snap", "enabled", true)) Snap();
-        }
-
-        /// <summary>是否仍然紧贴着自己记录的那条边。</summary>
-        public bool IsAgainstOwnEdge()
-        {
-            if (string.IsNullOrEmpty(EdgeSide)) return false;
-            ScreenArea area = ScreenArea.ForPoint(X + Width / 2, Y + Height / 2);
-            if (EdgeSide == "left") return X <= area.Left + 10;
-            if (EdgeSide == "right") return X + Width >= area.Right - 10;
-            if (EdgeSide == "top") return Y <= area.Top + 10;
-            if (EdgeSide == "bottom") return Y + Height >= area.Bottom - 10;
-            return false;
-        }
-
-        /// <summary>立刻解除贴边并恢复原始姿态（拖拽开始时调用，不再播放收起动画）。</summary>
-        public void Untuck()
-        {
-            TargetTuck = 0;
-            ApplyTuck(0);
-            EdgeSide = "";
-            EdgeHideAt = DateTime.MaxValue;
-            EdgeHidden = false;
-        }
-
-        public void Snap()
-        {
-            ScreenArea area = ScreenArea.ForPoint(X + Width / 2, Y + Height / 2);
-            double margin = cfg.GetNumber("snap", "marginPx", 6);
-            double distance = cfg.GetNumber("snap", "distancePx", 56);
-            string best = "";
-            double bestGap = double.MaxValue;
-            double gapLeft = X - area.Left;
-            double gapRight = area.Right - (X + Width);
-            double gapTop = Y - area.Top;
-            double gapBottom = area.Bottom - (Y + Height);
-            if (gapLeft <= distance && gapLeft < bestGap) { best = "left"; bestGap = gapLeft; }
-            if (gapRight <= distance && gapRight < bestGap) { best = "right"; bestGap = gapRight; }
-            if (gapTop <= distance && gapTop < bestGap) { best = "top"; bestGap = gapTop; }
-            if (gapBottom <= distance && gapBottom < bestGap) { best = "bottom"; bestGap = gapBottom; }
-            if (best == "left") { X = area.Left + margin; SetFacing(1); }
-            else if (best == "right") { X = area.Right - Width - margin; SetFacing(-1); }
-            else if (best == "top") { Y = area.Top + margin; }
-            else if (best == "bottom") { Y = area.Bottom - Height - margin; }
-            else
-            {
-                // Not near any edge: forget the previous attachment, otherwise the pet would
-                // later stroll back to that edge and tuck itself in.
-                EdgeSide = "";
-                EdgeHideAt = DateTime.MaxValue;
-                return;
-            }
-            ApplyPosition();
-            EdgeSide = best;
-            EdgeShownX = X;
-            EdgeShownY = Y;
-            EdgeHidden = false;
-            StopActionForEdge();
-        }
-
-        /// <summary>Snapped pets stay in edge/peek state and never keep an action running.</summary>
-        public void StopActionForEdge()
-        {
-            Action = "";
-            LastActionKey = "";
-            ActionStart = DateTime.MinValue;
-            ActionUntil = DateTime.MinValue;
-            packOverride = "";
-            packOverrideUntil = DateTime.MinValue;
-            Spin.Angle = 0;
-            Squash.ScaleX = 1;
-            Squash.ScaleY = 1;
-            Bob.X = 0;
-            Bob.Y = 0;
-            if (fx != null) fx.Stop();
-        }
-
-        /// <summary>Slides the pet out of (or back from) the screen edge it is snapped to.</summary>
-        public void StartEdgeSlide(bool hide)
-        {
-            if (string.IsNullOrEmpty(EdgeSide)) return;
-            StopActionForEdge();
-            if (hide)
-            {
-                EdgeShownX = X;
-                EdgeShownY = Y;
-                TargetTuck = 1;
-            }
-            else
-            {
-                TargetTuck = 0;
-            }
-            SpeedFactor = 1.0;
-            Mode = "edge";
+            SetIdleCore();
         }
 
         public void StartWalk()
@@ -918,10 +931,6 @@ namespace BalancePet
             if (!cfg.GetFlag("walk", "enabled", true)) return;
             ScreenArea area = ScreenArea.ForPoint(X + Width / 2, Y + Height / 2);
             double margin = cfg.GetNumber("walk", "marginPx", 12);
-            // Keep normal strolls out of the snap zone: only a user drag (or a throw) should
-            // park the pet against an edge, otherwise it would tuck itself in on its own.
-            double snapDistance = cfg.GetFlag("snap", "enabled", true) ? cfg.GetNumber("snap", "distancePx", 56) : 0;
-            margin += snapDistance;
             double minX = area.Left + margin;
             double maxX = Math.Max(minX, area.Right - Width - margin);
             double minY = area.Top + margin;
@@ -941,6 +950,26 @@ namespace BalancePet
             NextWaypoint();
             SpeedFactor = 0.9 + Program.Rng.NextDouble() * 0.35;
             Mode = "walk";
+        }
+
+        /// <summary>
+        /// 撞上别的桌宠后重新选一条路：先照常挑路，如果新目标和对方同向，
+        /// 就把目标镜像到反方向，避免刚推开又立刻走回对方身上。
+        /// </summary>
+        public void StartWalkAwayFrom(PetWindow other)
+        {
+            StartWalk();
+            if (Mode != "walk" || other == null) return;
+            double ox = other.X + other.Width / 2 - (X + Width / 2);
+            double oy = other.Y + other.Height / 2 - (Y + Height / 2);
+            double dx = FinalX - X;
+            double dy = FinalY - Y;
+            if (dx * ox + dy * oy <= 0) return;
+            double tx = X - dx;
+            double ty = Y - dy;
+            FinalX = Math.Max(walkMinX, Math.Min(walkMaxX, tx));
+            FinalY = Math.Max(walkMinY, Math.Min(walkMaxY, ty));
+            NextWaypoint();
         }
 
         /// <summary>下一段路点：落在"当前位置 → 终点"的 30%~75% 处，再叠一点垂直方向的偏移。</summary>
@@ -1125,6 +1154,8 @@ namespace BalancePet
             whale = null;
             activeSet = null;
             visual = null;
+            hitSource = null;
+            HitBox = new Rect(0, 0, 1, 1);
             if (host != null) host.Children.Clear();
             host = null;
             if (propLayer != null) propLayer.Children.Clear();
@@ -1165,7 +1196,6 @@ namespace BalancePet
             drag.LastY = Y;
             drag.LastAt = DateTime.UtcNow;
             Mode = "drag";
-            Untuck();   // 一拖动就立刻还原，不等松手
             Native.ReleaseCapture();
             Native.SendMessage(Handle, Native.WM_NCLBUTTONDOWN, (IntPtr)Native.HTCAPTION, IntPtr.Zero);
             FinishDrag(drag);
@@ -1201,6 +1231,26 @@ namespace BalancePet
         {
             drag = null;
             double moved = Math.Abs(X - state.OriginX) + Math.Abs(Y - state.OriginY);
+            if (Minimized)
+            {
+                Mode = "idle";
+                if (moved <= 9)
+                {
+                    if (suppressNextClick)
+                    {
+                        suppressNextClick = false;
+                        return;
+                    }
+                    EventHandler clickHandler = Clicked;
+                    if (clickHandler != null) clickHandler(this, EventArgs.Empty);
+                }
+                else
+                {
+                    ClampMinimized();
+                    ApplyPosition();
+                }
+                return;
+            }
             if (moved <= 9)
             {
                 Mode = "idle";
@@ -1215,8 +1265,6 @@ namespace BalancePet
                 return;
             }
             double speed = Math.Sqrt(state.VX * state.VX + state.VY * state.VY);
-            Dropped = true;
-            if (Tuck > 0.01 || EdgeHidden) Untuck();
             // 抛出要"又快又远"才算：慢速松手只是放下，避免拖出来时误触发抛出。
             double throwSpeed = cfg.GetNumber("throw", "minSpeedPxPerSec", 900);
             if (throwSpeed <= 0) throwSpeed = double.MaxValue;   // 配 0 = 关闭抛出
@@ -1229,12 +1277,6 @@ namespace BalancePet
                 return;
             }
             SetIdleAfterDrag();
-        }
-
-        private void OnMouseEnter(object sender, MouseEventArgs e)
-        {
-            EventHandler handler = Hovered;
-            if (handler != null) handler(this, EventArgs.Empty);
         }
 
         private void OnDoubleClick(object sender, MouseButtonEventArgs e)
@@ -1259,7 +1301,6 @@ namespace BalancePet
 
         public event EventHandler Clicked;
         public event EventHandler ContextRequested;
-        public event EventHandler Hovered;
         public event EventHandler Moved;
         public event Action<object, bool> WheelZoomed;
     }

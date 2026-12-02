@@ -97,7 +97,8 @@ namespace BalancePet
 
     internal static class Providers
     {
-        public static string Version = "1.2.0";
+        // 统一跟 Program.Version 走，避免 UA 里出现旧版本号。
+        public static readonly string Version = Program.Version;
         private static readonly object PlatformUsageCacheLock = new object();
         private static string platformUsageCacheToken = "";
         private static string platformUsageCacheDay = "";
@@ -429,36 +430,40 @@ namespace BalancePet
         private static string Get(Config cfg, string url, string auth, string key)
         {
             HttpClient client = Http.For(cfg, 12);
-            HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.TryAddWithoutValidation("User-Agent", "balance-pet/" + Version);
-            if (auth == "bearer" && !string.IsNullOrEmpty(key))
+            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url))
             {
-                request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
+                request.Headers.TryAddWithoutValidation("User-Agent", "balance-pet/" + Version);
+                if (auth == "bearer" && !string.IsNullOrEmpty(key))
+                {
+                    request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
+                }
+                else if (auth == "x-api-key" && !string.IsNullOrEmpty(key))
+                {
+                    request.Headers.TryAddWithoutValidation("x-api-key", key);
+                }
+                using (HttpResponseMessage response = client.SendAsync(request).Result)
+                {
+                    string body = response.Content.ReadAsStringAsync().Result;
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        int code = (int)response.StatusCode;
+                        string message;
+                        if (code == 400) message = "请求参数或 API Key 格式不正确";
+                        else if (code == 401 || code == 403) message = "密钥无效或权限不足";
+                        else if (code == 404) message = "接口不存在";
+                        else if (code == 429) message = "请求过于频繁，稍后再试";
+                        else if (code == 451) message = "网络出口被服务方限制（HTTP 451），请更换线路/节点或设置 network.proxy";
+                        else message = "请求失败";
+                        string detail = ErrorMessageOf(body);
+                        if (string.IsNullOrEmpty(detail) && !string.IsNullOrEmpty(body))
+                            detail = ErrorBodyDetail(body);
+                        string text = "HTTP " + code + " · " + message;
+                        if (!string.IsNullOrEmpty(detail)) text += "（" + detail + "）";
+                        throw new ProviderException(text, body);
+                    }
+                    return body;
+                }
             }
-            else if (auth == "x-api-key" && !string.IsNullOrEmpty(key))
-            {
-                request.Headers.TryAddWithoutValidation("x-api-key", key);
-            }
-            HttpResponseMessage response = client.SendAsync(request).Result;
-            string body = response.Content.ReadAsStringAsync().Result;
-            if (!response.IsSuccessStatusCode)
-            {
-                int code = (int)response.StatusCode;
-                string message;
-                if (code == 400) message = "请求参数或 API Key 格式不正确";
-                else if (code == 401 || code == 403) message = "密钥无效或权限不足";
-                else if (code == 404) message = "接口不存在";
-                else if (code == 429) message = "请求过于频繁，稍后再试";
-                else if (code == 451) message = "网络出口被服务方限制（HTTP 451），请更换线路/节点或设置 network.proxy";
-                else message = "请求失败";
-                string detail = ErrorMessageOf(body);
-                if (string.IsNullOrEmpty(detail) && !string.IsNullOrEmpty(body))
-                    detail = ErrorBodyDetail(body);
-                string text = "HTTP " + code + " · " + message;
-                if (!string.IsNullOrEmpty(detail)) text += "（" + detail + "）";
-                throw new ProviderException(text, body);
-            }
-            return body;
         }
 
         /// <summary>Pulls error.message out of the provider's JSON error envelope.</summary>
@@ -928,26 +933,30 @@ namespace BalancePet
         {
             string url = "https://platform.deepseek.com" + path;
             HttpClient client = Http.For(cfg, 15);
-            HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
-            request.Headers.TryAddWithoutValidation("Accept", "application/json");
-            request.Headers.TryAddWithoutValidation("Origin", "https://platform.deepseek.com");
-            request.Headers.TryAddWithoutValidation("Referer", "https://platform.deepseek.com/usage");
-            request.Headers.TryAddWithoutValidation("x-app-version", "1.0.0");
-            request.Headers.TryAddWithoutValidation("x-client-platform", "web");
-            request.Headers.TryAddWithoutValidation("User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                + "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
-            HttpResponseMessage response = client.SendAsync(request).Result;
-            string body = response.Content.ReadAsStringAsync().Result;
-            if (!response.IsSuccessStatusCode)
+            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url))
             {
-                int code = (int)response.StatusCode;
-                if (code == 401 || code == 403) throw new InvalidOperationException("平台 Token 无效或已过期");
-                if (code == 429) throw new InvalidOperationException("平台用量接口请求过于频繁");
-                throw new InvalidOperationException("平台用量接口 HTTP " + code.ToString(CultureInfo.InvariantCulture));
+                request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+                request.Headers.TryAddWithoutValidation("Accept", "application/json");
+                request.Headers.TryAddWithoutValidation("Origin", "https://platform.deepseek.com");
+                request.Headers.TryAddWithoutValidation("Referer", "https://platform.deepseek.com/usage");
+                request.Headers.TryAddWithoutValidation("x-app-version", "1.0.0");
+                request.Headers.TryAddWithoutValidation("x-client-platform", "web");
+                request.Headers.TryAddWithoutValidation("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
+                using (HttpResponseMessage response = client.SendAsync(request).Result)
+                {
+                    string body = response.Content.ReadAsStringAsync().Result;
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        int code = (int)response.StatusCode;
+                        if (code == 401 || code == 403) throw new InvalidOperationException("平台 Token 无效或已过期");
+                        if (code == 429) throw new InvalidOperationException("平台用量接口请求过于频繁");
+                        throw new InvalidOperationException("平台用量接口 HTTP " + code.ToString(CultureInfo.InvariantCulture));
+                    }
+                    return body;
+                }
             }
-            return body;
         }
 
         private static void HistoryWindow(int days, out long start, out long end)

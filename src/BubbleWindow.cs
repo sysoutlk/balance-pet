@@ -24,6 +24,7 @@ namespace BalancePet
     {
         public string Mode = "data";
         public string Title = "";
+        public string Label = "";
         public string Big = "";
         public double BigSize = 26;
         public string BigColor = "";
@@ -32,6 +33,7 @@ namespace BalancePet
         public List<KeyValuePair<string, string>> Rows = new List<KeyValuePair<string, string>>();
         public string PeakText = "";
         public bool PeakNow;
+        public bool ShowPeak = true;
         public bool ShowTrend;
         public List<DayUsage> Trend = new List<DayUsage>();
         public string TrendCurrency = "CNY";
@@ -739,6 +741,7 @@ namespace BalancePet
         {
             if (cfg == null) return;
             config = cfg;
+            Topmost = cfg.GetFlagAt("ui.petTopmost", true);
             string theme = cfg.GetString("bubble", "theme", "");
             if (string.IsNullOrEmpty(theme)) theme = cfg.GetString("bubble", "style", "light");
             palette = BubbleTheme.Resolve(theme, config);
@@ -880,12 +883,6 @@ namespace BalancePet
                     textOverrides[pair.Key] = value;
                 }
             }
-            title.Foreground = Override("title", palette.Title);
-            amount.Foreground = Override("big", palette.Big);
-            sub.Foreground = Override("sub", palette.Muted);
-            quip.Foreground = Override("quip", palette.QuipText);
-            quipLine.Foreground = Override("quip", SecondaryTextColor);
-            source.Foreground = Override("source", SecondaryTextColor);
             titleDot.Fill = CurrentBrush();
             tailTopShape.FillBrush = card.Background;
             tailTopShape.StrokeBrush = card.BorderBrush;
@@ -893,14 +890,14 @@ namespace BalancePet
             tailBottomShape.FillBrush = card.Background;
             tailBottomShape.StrokeBrush = card.BorderBrush;
             tailBottomShape.StrokeWidth = card.BorderThickness.Left;
-            titleDot.Fill = CurrentBrush();
-            title.Foreground = new SolidColorBrush(palette.Title);
-            amount.Foreground = new SolidColorBrush(palette.Big);
-            sub.Foreground = new SolidColorBrush(palette.Muted);
             quipBox.Background = new SolidColorBrush(palette.QuipBackground);
-            quip.Foreground = new SolidColorBrush(palette.QuipText);
-            quipLine.Foreground = new SolidColorBrush(SecondaryTextColor);
-            source.Foreground = new SolidColorBrush(SecondaryTextColor);
+            // 逐元素覆盖必须放在主题色之后，否则会被上面的 palette 赋值抹掉。
+            title.Foreground = Override("title", palette.Title);
+            amount.Foreground = Override("big", palette.Big);
+            sub.Foreground = Override("sub", palette.Muted);
+            quip.Foreground = Override("quip", palette.QuipText);
+            quipLine.Foreground = Override("quip", SecondaryTextColor);
+            source.Foreground = Override("source", SecondaryTextColor);
             ApplyAccentBrushes();
         }
 
@@ -960,7 +957,7 @@ namespace BalancePet
             viewMode = string.IsNullOrEmpty(view.Mode) ? "data" : view.Mode;
             title.Text = view.Title;
             title.ToolTip = view.Title;
-            bool showPeakBadge = viewMode == "balance" && !string.IsNullOrEmpty(view.PeakText);
+            bool showPeakBadge = viewMode == "balance" && view.ShowPeak && !string.IsNullOrEmpty(view.PeakText);
             if (showPeakBadge) RefreshPeak(view.PeakText, view.PeakNow);
             else badge.Visibility = Visibility.Collapsed;
             title.MaxWidth = frame.HeaderTitleWidth(showPeakBadge);
@@ -1242,6 +1239,7 @@ namespace BalancePet
 
         private string PrimaryLabel(BubbleView view)
         {
+            if (!string.IsNullOrEmpty(view.Label)) return view.Label;
             switch (view.Mode)
             {
                 case "balance": return "可用余额";
@@ -1550,11 +1548,14 @@ namespace BalancePet
             }
             else
             {
+                // 紧凑布局的页面区高度有限，金额区略压低、明细留两行，
+                // 否则「日均 / 最高」这类副行会被页底裁掉。
+                bool compactLayout = layout != null && layout.Id == "compact";
                 hero = PageAmount(string.IsNullOrEmpty(primary) ? "--" : primary,
                     view.Mode == "provider" || view.Mode == "balance" ? 26 : 28,
-                    primaryColor, 40);
+                    primaryColor, compactLayout ? 32 : 40);
             }
-            hero.Margin = new Thickness(0, 2, 0, 0);
+            hero.Margin = new Thickness(0, layout != null && layout.Id == "compact" ? 1 : 2, 0, 0);
             Grid.SetRow(hero, 1);
             page.Children.Add(hero);
 
@@ -1571,11 +1572,13 @@ namespace BalancePet
                 if (string.IsNullOrEmpty(text) && view.Rows.Count > 0) text = RowsInline(view);
                 TextBlock block = PageText(8.7, palette.Muted, string.IsNullOrEmpty(text) ? "" : text);
                 block.TextWrapping = TextWrapping.Wrap;
-                block.MaxHeight = ScaledTextHeight(31);
+                block.MaxHeight = ScaledTextHeight(
+                    layout != null && layout.Id == "compact" ? 24 : 31);
                 block.ToolTip = text;
                 detail = block;
             }
-            detail.Margin = new Thickness(0, 5, 0, 0);
+            detail.Margin = new Thickness(0,
+                layout != null && layout.Id == "compact" ? 3 : 5, 0, 0);
             Grid.SetRow(detail, 2);
             page.Children.Add(detail);
 
@@ -1983,7 +1986,8 @@ namespace BalancePet
 
             StackPanel main = new StackPanel();
             main.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock label = PageText(9.2, palette.Muted, "可用余额");
+            TextBlock label = PageText(9.2, palette.Muted,
+                string.IsNullOrEmpty(view.Label) ? "可用余额" : view.Label);
             label.Margin = new Thickness(0, 0, 0, 3);
             main.Children.Add(label);
 
@@ -3309,7 +3313,8 @@ namespace BalancePet
 
         public void RefreshPeak(string peakText, bool peakNow)
         {
-            if (string.IsNullOrEmpty(peakText) || viewMode != "balance")
+            if (string.IsNullOrEmpty(peakText) || viewMode != "balance"
+                || (lastView != null && !lastView.ShowPeak))
             {
                 badge.Visibility = Visibility.Collapsed;
                 return;
@@ -3492,6 +3497,16 @@ namespace BalancePet
             Visibility = Visibility.Visible;
             UpdateLayout();
             Position(true);
+        }
+
+        /// <summary>气泡也是置顶窗口，定时重新声明一次，避免被别的置顶程序压住。</summary>
+        public void ReassertTopmost()
+        {
+            if (!Topmost || Visibility != Visibility.Visible) return;
+            IntPtr handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (handle == IntPtr.Zero) return;
+            Native.SetWindowPos(handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
         }
 
         public void HideNow()

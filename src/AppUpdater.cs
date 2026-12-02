@@ -30,18 +30,23 @@ namespace BalancePet
         public static AvailableUpdate Check(Config cfg)
         {
             HttpClient client = Http.For(cfg, 20);
-            HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApi);
-            request.Headers.TryAddWithoutValidation("User-Agent", "balance-pet-updater/" + Program.Version);
-            request.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
-            HttpResponseMessage response = client.SendAsync(request).Result;
-            string body = response.Content.ReadAsStringAsync().Result;
-            if (!response.IsSuccessStatusCode)
+            string body;
+            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApi))
             {
-                int code = (int)response.StatusCode;
-                if (code == 403 || code == 429)
-                    throw new InvalidOperationException("更新检查请求过于频繁，请稍后再试");
-                throw new InvalidOperationException("检查更新失败：HTTP "
-                    + code.ToString(CultureInfo.InvariantCulture));
+                request.Headers.TryAddWithoutValidation("User-Agent", "balance-pet-updater/" + Program.Version);
+                request.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+                using (HttpResponseMessage response = client.SendAsync(request).Result)
+                {
+                    body = response.Content.ReadAsStringAsync().Result;
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        int code = (int)response.StatusCode;
+                        if (code == 403 || code == 429)
+                            throw new InvalidOperationException("更新检查请求过于频繁，请稍后再试");
+                        throw new InvalidOperationException("检查更新失败：HTTP "
+                            + code.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
             }
 
             Dictionary<string, object> release = Json.ReadText(body);
@@ -92,47 +97,51 @@ namespace BalancePet
             try
             {
                 HttpClient client = Http.For(cfg, 60);
-                HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, update.SetupUrl);
-                request.Headers.TryAddWithoutValidation(
-                    "User-Agent", "balance-pet-updater/" + Program.Version);
-                request.Headers.TryAddWithoutValidation("Accept", "application/octet-stream");
-                HttpResponseMessage response = client.SendAsync(
-                    request, HttpCompletionOption.ResponseHeadersRead).Result;
-                if (!response.IsSuccessStatusCode)
-                    throw new InvalidOperationException("下载安装器失败：HTTP "
-                        + ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture));
-
-                long total = response.Content.Headers.ContentLength.HasValue
-                    ? response.Content.Headers.ContentLength.Value : update.Size;
-                long received = 0;
-                int lastPercent = -1;
-                using (Stream input = response.Content.ReadAsStreamAsync().Result)
-                using (FileStream output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (SHA256 hash = SHA256.Create())
+                using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, update.SetupUrl))
                 {
-                    byte[] buffer = new byte[81920];
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    request.Headers.TryAddWithoutValidation(
+                        "User-Agent", "balance-pet-updater/" + Program.Version);
+                    request.Headers.TryAddWithoutValidation("Accept", "application/octet-stream");
+                    using (HttpResponseMessage response = client.SendAsync(
+                        request, HttpCompletionOption.ResponseHeadersRead).Result)
                     {
-                        output.Write(buffer, 0, read);
-                        hash.TransformBlock(buffer, 0, read, null, 0);
-                        received += read;
-                        if (total > 0)
+                        if (!response.IsSuccessStatusCode)
+                            throw new InvalidOperationException("下载安装器失败：HTTP "
+                                + ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture));
+
+                        long total = response.Content.Headers.ContentLength.HasValue
+                            ? response.Content.Headers.ContentLength.Value : update.Size;
+                        long received = 0;
+                        int lastPercent = -1;
+                        using (Stream input = response.Content.ReadAsStreamAsync().Result)
+                        using (FileStream output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        using (SHA256 hash = SHA256.Create())
                         {
-                            int percent = (int)Math.Min(100, received * 100 / total);
-                            if (percent != lastPercent)
+                            byte[] buffer = new byte[81920];
+                            int read;
+                            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                             {
-                                lastPercent = percent;
-                                if (progress != null) progress(percent);
+                                output.Write(buffer, 0, read);
+                                hash.TransformBlock(buffer, 0, read, null, 0);
+                                received += read;
+                                if (total > 0)
+                                {
+                                    int percent = (int)Math.Min(100, received * 100 / total);
+                                    if (percent != lastPercent)
+                                    {
+                                        lastPercent = percent;
+                                        if (progress != null) progress(percent);
+                                    }
+                                }
                             }
+                            hash.TransformFinalBlock(new byte[0], 0, 0);
+                            string actual = BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
+                            if (!string.Equals(actual, update.Sha256, StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("安装器 SHA-256 校验失败");
+                            if (update.Size > 0 && received != update.Size)
+                                throw new InvalidOperationException("安装器文件大小校验失败");
                         }
                     }
-                    hash.TransformFinalBlock(new byte[0], 0, 0);
-                    string actual = BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
-                    if (!string.Equals(actual, update.Sha256, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("安装器 SHA-256 校验失败");
-                    if (update.Size > 0 && received != update.Size)
-                        throw new InvalidOperationException("安装器文件大小校验失败");
                 }
                 if (File.Exists(target)) File.Delete(target);
                 File.Move(temp, target);

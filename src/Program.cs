@@ -22,7 +22,7 @@ namespace BalancePet
 {
     internal static class Program
     {
-        public const string Version = "1.2.7";
+        public const string Version = "1.2.8";
         public static readonly Random Rng = new Random();
         public static Config CurrentConfig;
         public static int DemoPageIndex;

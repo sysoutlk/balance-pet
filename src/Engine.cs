@@ -24,8 +24,11 @@ namespace BalancePet
         public readonly List<PetWindow> Pets = new List<PetWindow>();
         public readonly BubbleWindow Bubble = new BubbleWindow();
         private readonly SettingsPanel panel;
+        private readonly QuickPanel quickPanel;
+        private TrayIcon tray;
         private DateTime lastTick = DateTime.UtcNow;
         private DateTime lastPositionSave = DateTime.UtcNow;
+        private DateTime nextTopmostAt = DateTime.MinValue;
         private DateTime nextCloneStepAt = DateTime.MinValue;
         private bool cloneFalling;
         private DateTime demoActionAt = DateTime.MinValue;
@@ -43,6 +46,22 @@ namespace BalancePet
         private readonly HashSet<string> balanceLatched = new HashSet<string>();
         private readonly HashSet<string> budgetLatched = new HashSet<string>();
         private readonly HashSet<string> quotaLatched = new HashSet<string>();
+        private readonly HashSet<string> runwayLatched = new HashSet<string>();
+        private bool wasIdleSleeping;
+        private bool idleSleeping;
+        private double? lastPrimaryBalance;
+        private string lastBalanceProviderId = "";
+        private DateTime focusUntil = DateTime.MinValue;
+        private bool focusActive;
+        private bool bubbleIsFocus;
+        private DateTime nextFocusBubbleAt = DateTime.MinValue;
+        private DateTime nextPetInteractionCheck = DateTime.MinValue;
+        private readonly Dictionary<string, DateTime> petInteractionAt = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private int checkInStreak;
+        private int affection;
+        private int petClickCombo;
+        private DateTime lastPetClickAt = DateTime.MinValue;
+        private DateTime nextCheckInCheck = DateTime.MinValue;
         private int bubblePage;
         private bool bubbleIsMessage;
         private bool bubbleIsAlert;
@@ -61,13 +80,19 @@ namespace BalancePet
             Demo = demo;
             Data = new DataService(cfg);
             panel = new SettingsPanel(cfg, this);
+            quickPanel = new QuickPanel(cfg, this);
         }
 
         public void Start()
         {
             Log.Write("start data-root=" + AppPaths.DataRoot);
             panel.Build();
+            Bubble.Topmost = cfg.GetFlagAt("ui.petTopmost", true);
             BuildPets();
+            affection = (int)cfg.GetNumber("affection", "value", 0);
+            tray = new TrayIcon(this);
+            RecordCheckIn();
+            tray.UpdateStatus(TrayStatusText());
             Data.Updated += OnDataUpdated;
             Data.Start();
             timer.Interval = TimeSpan.FromMilliseconds(60);
@@ -116,11 +141,7 @@ namespace BalancePet
                     y = area.Bottom - pet.Height - 20;
                 }
                 pet.Place(x, y);
-                // Snap on startup too, so a pet saved against an edge hides itself later.
                 pet.SetIdle();
-                // 启动时不沿用上次的贴边记录，避免"一打开就全部贴边"。
-                pet.EdgeSide = "";
-                pet.EdgeHideAt = DateTime.MaxValue;
                 WirePet(pet);
                 Pets.Add(pet);
                 pet.Show();
@@ -132,7 +153,6 @@ namespace BalancePet
             pet.Clicked += OnPetClicked;
             pet.ContextRequested += OnPetContextRequested;
             pet.WheelZoomed += OnPetWheelZoomed;
-            pet.Hovered += OnPetHovered;
             pet.Moved += OnPetMoved;
         }
 
@@ -145,6 +165,36 @@ namespace BalancePet
             if (dt < 0.005) dt = 0.005;
             if (dt > 0.6) dt = 0.6;
 
+            if (focusActive && now >= focusUntil) EndFocus(true);
+            if (now >= nextCheckInCheck)
+            {
+                nextCheckInCheck = now.AddMinutes(5);
+                RecordCheckIn();
+            }
+            idleSleeping = IsIdleSleeping();
+            if (idleSleeping && !wasIdleSleeping)
+            {
+                wasIdleSleeping = true;
+                foreach (PetWindow item in Pets)
+                {
+                    if (!item.Minimized) item.SetEmotion("sleepy", 3600);
+                }
+            }
+            else if (!idleSleeping && wasIdleSleeping)
+            {
+                wasIdleSleeping = false;
+                if (!focusActive) WelcomeBack();
+            }
+            if (focusActive)
+            {
+                HoldFocus();
+                if (bubbleIsFocus && Bubble.Visibility == Visibility.Visible && now >= nextFocusBubbleAt)
+                {
+                    Bubble.UpdateFrom(BuildFocusView());
+                    nextFocusBubbleAt = now.AddSeconds(1);
+                }
+            }
+
             bool active = false;
             double walkSpeed = cfg.GetNumber("walk", "speedPxPerSec", 72);
             foreach (PetWindow pet in Pets)
@@ -153,7 +203,9 @@ namespace BalancePet
                 if (pet.Mode != "idle" || pet.Action.Length > 0) active = true;
             }
             // 多桌宠碰撞：互相推开 + 把速度带给被撞的那只（撞到第三只还能继续串）
-            if (Pets.Count > 1 && ResolveCollisions(now, dt, walkSpeed)) active = true;
+            if (Pets.Count > 1 && cfg.GetFlagAt("petsCollide", true)
+                && ResolveCollisions(now, dt, walkSpeed)) active = true;
+            if (!focusActive && !idleSleeping) CheckPetInteraction(now);
 
             if (AutoSplitDue(now)) active = true;
 
@@ -174,6 +226,7 @@ namespace BalancePet
                 if (!Demo && now >= Bubble.HideAt) Bubble.HideNow();
                 active = true;
             }
+            MaintainTopmost(now);
 
             // 帧率可调：动作/拖动/扔出去时按 frames.activePerSecond，闲下来按 frames.idlePerSecond
             TimeSpan interval = active
@@ -186,6 +239,37 @@ namespace BalancePet
                 lastPositionSave = now;
                 SavePositions();
             }
+        }
+
+        /// <summary>
+        /// 定时把桌宠/气泡重新声明为置顶：Windows 的置顶层按激活顺序排队，别的置顶程序
+        /// 一激活就会盖住我们；重新 SetWindowPos(HWND_TOPMOST) 能把桌宠拎回最上层。
+        /// </summary>
+        private void MaintainTopmost(DateTime now)
+        {
+            if (now < nextTopmostAt) return;
+            nextTopmostAt = now.AddSeconds(1.5);
+            foreach (PetWindow pet in Pets) pet.ReassertTopmost();
+            if (Bubble.Visibility == Visibility.Visible) Bubble.ReassertTopmost();
+            if (quickPanel.IsShown && !quickPanel.HasOpenDropDown) quickPanel.ReassertTopmost();
+            // 设置面板自己也是置顶窗口：最后声明，保证它压在桌宠和气泡上面。
+            if (panel.IsVisible) panel.ReassertTopmost();
+        }
+
+        /// <summary>切换「始终置顶」：立即作用到所有桌宠、气泡，并写入实时配置。</summary>
+        public void SetPetTopmost(bool topmost)
+        {
+            cfg.SetAt("ui.petTopmost", topmost);
+            cfg.Save();
+            panel.SyncFromLive("ui", "petTopmost", topmost);
+            foreach (PetWindow pet in Pets) pet.SetTopmost(topmost);
+            Bubble.Topmost = topmost;
+        }
+
+        /// <summary>把快捷面板的改动同步进全量设置的草稿，避免之后保存时回退。</summary>
+        public void SyncDraftValue(string section, string key, object value)
+        {
+            panel.SyncFromLive(section, key, value);
         }
 
         /// <summary>把「每秒多少帧」换算成定时器间隔（毫秒）：帧率可调（frames.*），带上下限兜底。</summary>
@@ -204,9 +288,14 @@ namespace BalancePet
 
         private void UpdatePet(PetWindow pet, DateTime now, double dt)
         {
+            if (pet.Minimized)
+            {
+                pet.Mode = "idle";
+                return;
+            }
             double speed = cfg.GetNumber("walk", "speedPxPerSec", 72);
-            bool sleeping = pet.Sleeping;
-            bool pinnedMode = !string.IsNullOrEmpty(pet.PinnedActionKey());
+            bool sleeping = pet.Sleeping || idleSleeping;
+            bool pinnedMode = !focusActive && !idleSleeping && !string.IsNullOrEmpty(pet.PinnedActionKey());
             AdvanceFrames(pet, dt, sleeping);
 
             if (pet.Mode == "drag")
@@ -235,8 +324,7 @@ namespace BalancePet
                 if (speedNow < stopSpeed)
                 {
                     pet.Spin.Angle = 0;
-                    pet.SetIdleAfterThrow();   // 扔到哪就停哪，不再被吸到屏幕边上
-                    ScheduleEdgeHide(pet, now);
+                    pet.SetIdleAfterThrow();   // 扔到哪就停哪
                 }
                 return;
             }
@@ -245,12 +333,6 @@ namespace BalancePet
             {
                 UpdatePinnedAction(pet, now);
                 pet.ApplyPosition();
-                return;
-            }
-
-            if (pet.Mode == "edge")
-            {
-                UpdateEdgeSlide(pet, now, dt);
                 return;
             }
 
@@ -269,7 +351,6 @@ namespace BalancePet
                 {
                     if (pet.NextLeg()) return;   // 折线散步：接着走下一段，别直接收工
                     pet.SetIdle();
-                    ScheduleEdgeHide(pet, now);
                     return;
                 }
                 double step = speed * pet.SpeedFactor * dt;
@@ -336,44 +417,6 @@ namespace BalancePet
             // idle
             pet.Spin.Angle = 0;
             pet.Bob.Y = pet.IsPetPack ? 0 : Math.Sin(now.TimeOfDay.TotalSeconds * 1.4 + pet.Phase) * (sleeping ? 0.8 : 1.6);
-            if (pinnedMode && (pet.EdgeHidden || pet.Tuck > 0.01))
-            {
-                pet.Untuck();
-                pet.EdgeHideAt = DateTime.MaxValue;
-            }
-            if (!pinnedMode && pet.EdgeHidden)
-            {
-                if (!EdgeHideEnabled(pet))
-                {
-                    pet.StartEdgeSlide(false);
-                    return;
-                }
-                // Stays tucked in (with its own animation) until the user drags it out.
-                return;
-            }
-            if (!pinnedMode && pet.Dropped && EdgeHideEnabled(pet))
-            {
-                // Dropped against an edge: tuck in right away instead of waiting for the timer.
-                pet.Dropped = false;
-                pet.StartEdgeSlide(true);
-                return;
-            }
-            pet.Dropped = false;
-            if (!pinnedMode && pet.Tuck > 0.01) return;   // mid-tuck: no walking, no random actions
-            RefreshEdgeAttachment(pet);
-            if (!pinnedMode && !string.IsNullOrEmpty(pet.EdgeSide))
-            {
-                pet.StopActionForEdge();
-                if (EdgeHideEnabled(pet) && pet.EdgeHideAt == DateTime.MaxValue)
-                {
-                    ScheduleEdgeHide(pet, now);
-                }
-                else if (EdgeHideEnabled(pet) && now >= pet.EdgeHideAt)
-                {
-                    pet.StartEdgeSlide(true);
-                }
-                return;
-            }
             if (sleeping && !pinnedMode) return;
             if (!pinnedMode && now >= pet.NextWalkAt && cfg.GetFlag("walk", "enabled", true))
             {
@@ -394,10 +437,6 @@ namespace BalancePet
         {
             string pinned = pet.PinnedActionKey();
             if (string.IsNullOrEmpty(pinned)) return;
-            pet.Untuck();
-            pet.EdgeSide = "";
-            pet.EdgeHidden = false;
-            pet.EdgeHideAt = DateTime.MaxValue;
             pet.NextWalkAt = DateTime.MaxValue;
             pet.NextActionAt = now;
             if (pet.Mode != "idle") pet.SetIdle();
@@ -433,69 +472,101 @@ namespace BalancePet
         {
             bool touched = false;
             double carryFactor = cfg.GetNumber("throw", "carryFactor", 0.72);
-            for (int i = 0; i < Pets.Count; i++)
+            // 两轮：第一轮处理位移/冲量/反馈，第二轮只补位置，避免三只以上叠在一起抖。
+            for (int pass = 0; pass < 2; pass++)
             {
-                for (int j = i + 1; j < Pets.Count; j++)
+                bool passTouched = false;
+                for (int i = 0; i < Pets.Count; i++)
                 {
-                    PetWindow a = Pets[i];
-                    PetWindow b = Pets[j];
-                    // 收起 / 正在收放的宠物不参与：它们贴在屏幕边上，被推会穿帮。
-                    if (a.EdgeHidden || b.EdgeHidden || a.Tuck > 0.01 || b.Tuck > 0.01) continue;
-                    if (a.Mode == "edge" || b.Mode == "edge") continue;
-                    double avx, avy, bvx, bvy;
-                    MotionOf(a, walkSpeed, out avx, out avy);
-                    MotionOf(b, walkSpeed, out bvx, out bvy);
-                    // 按相对速度把检测盒撑开：扔得快的宠物不会一帧"穿"过对方。
-                    double growX = Math.Min(40, Math.Abs(avx - bvx) * dt * 0.5);
-                    double growY = Math.Min(40, Math.Abs(avy - bvy) * dt * 0.5);
-                    double overlapX = Math.Min(a.X + a.Width + growX, b.X + b.Width + growX) - Math.Max(a.X - growX, b.X - growX);
-                    if (overlapX <= 0) continue;
-                    double overlapY = Math.Min(a.Y + a.Height + growY, b.Y + b.Height + growY) - Math.Max(a.Y - growY, b.Y - growY);
-                    if (overlapY <= 0) continue;
-                    bool aFree = a.Mode != "drag";
-                    bool bFree = b.Mode != "drag";
-                    if (!aFree && !bFree) continue;
-                    double shareA = aFree && bFree ? 0.5 : (aFree ? 1.0 : 0.0);
-                    double shareB = 1.0 - shareA;
-                    double dirX = 0;
-                    double dirY = 0;
-                    if (overlapX <= overlapY)
+                    for (int j = i + 1; j < Pets.Count; j++)
                     {
-                        dirX = b.X + b.Width / 2 >= a.X + a.Width / 2 ? 1.0 : -1.0;
-                        a.X -= dirX * overlapX * shareA;
-                        b.X += dirX * overlapX * shareB;
-                    }
-                    else
-                    {
-                        dirY = b.Y + b.Height / 2 >= a.Y + a.Height / 2 ? 1.0 : -1.0;
-                        a.Y -= dirY * overlapY * shareA;
-                        b.Y += dirY * overlapY * shareB;
-                    }
-                    double pushB = Carry(a, b, dirX, dirY, shareB, carryFactor);
-                    double pushA = Carry(b, a, -dirX, -dirY, shareA, carryFactor);
-                    if (shareA > 0 && a.Mode == "walk") a.StartWalk();   // 撞上了就换条路走
-                    if (shareB > 0 && b.Mode == "walk") b.StartWalk();
-                    ClampToScreen(a);
-                    ClampToScreen(b);
-                    a.ApplyPosition();
-                    b.ApplyPosition();
-                    touched = true;
-                    // 撞得狠才有台词，并且限流，不然两只挨着会一直叭叭。
-                    double push = Math.Max(pushA, pushB);
-                    if (push >= 450 && (now - lastBumpQuipAt).TotalSeconds > 9 && Program.Rng.NextDouble() < 0.7)
-                    {
-                        a.SetEmotion("startle", 1.8);
-                        b.SetEmotion("angry", 2.2);
-                        a.PlayPackOneShot("bump", 1.1);
-                        b.PlayPackOneShot("bump", 1.1);
-                        string quip = QuipFor("bump");
-                        if (!string.IsNullOrEmpty(quip))
+                        PetWindow a = Pets[i];
+                        PetWindow b = Pets[j];
+                        if (a.Minimized || b.Minimized) continue;
+                        double avx, avy, bvx, bvy;
+                        MotionOf(a, walkSpeed, out avx, out avy);
+                        MotionOf(b, walkSpeed, out bvx, out bvy);
+                        // 碰撞盒用可见包围盒，不再用整窗：透明边距不该算成身体。
+                        Rect ra = a.HitRect;
+                        Rect rb = b.HitRect;
+                        double growX = Math.Min(6, Math.Abs(avx - bvx) * dt * 0.5);
+                        double growY = Math.Min(6, Math.Abs(avy - bvy) * dt * 0.5);
+                        Rect ia = ra;
+                        Rect ib = rb;
+                        ia.Inflate(growX, growY);
+                        ib.Inflate(growX, growY);
+                        double overlapX = Math.Min(ia.Right, ib.Right) - Math.Max(ia.Left, ib.Left);
+                        if (overlapX <= 0) continue;
+                        double overlapY = Math.Min(ia.Bottom, ib.Bottom) - Math.Max(ia.Top, ib.Top);
+                        if (overlapY <= 0) continue;
+                        bool aFree = a.Mode != "drag";
+                        bool bFree = b.Mode != "drag";
+                        if (!aFree && !bFree) continue;
+                        // 大个子推小个子：质量用缩放平方，拖拽中的质量视为无限。
+                        double massA = Math.Max(0.25, a.Scale * a.Scale);
+                        double massB = Math.Max(0.25, b.Scale * b.Scale);
+                        double invA = aFree ? 1.0 / massA : 0;
+                        double invB = bFree ? 1.0 / massB : 0;
+                        double invSum = invA + invB;
+                        double shareA = invSum <= 0 ? 0 : invA / invSum;
+                        double shareB = invSum <= 0 ? 0 : invB / invSum;
+                        double dirX = 0;
+                        double dirY = 0;
+                        if (overlapX <= overlapY)
                         {
-                            lastBumpQuipAt = now;
-                            ShowBubbleText(pushB >= pushA ? b : a, quip);
+                            dirX = rb.Left + rb.Width / 2 >= ra.Left + ra.Width / 2 ? 1.0 : -1.0;
+                            a.X -= dirX * overlapX * shareA;
+                            b.X += dirX * overlapX * shareB;
+                        }
+                        else
+                        {
+                            dirY = rb.Top + rb.Height / 2 >= ra.Top + ra.Height / 2 ? 1.0 : -1.0;
+                            a.Y -= dirY * overlapY * shareA;
+                            b.Y += dirY * overlapY * shareB;
+                        }
+                        double pushB = 0;
+                        double pushA = 0;
+                        if (pass == 0)
+                        {
+                            pushB = Carry(a, b, dirX, dirY, shareB, carryFactor);
+                            pushA = Carry(b, a, -dirX, -dirY, shareA, carryFactor);
+                            if (shareA > 0 && a.Mode == "walk") a.StartWalkAwayFrom(b);
+                            if (shareB > 0 && b.Mode == "walk") b.StartWalkAwayFrom(a);
+                        }
+                        ClampToScreen(a);
+                        ClampToScreen(b);
+                        a.ApplyPosition();
+                        b.ApplyPosition();
+                        touched = true;
+                        passTouched = true;
+                        if (pass > 0) continue;
+                        // 每次碰撞都给一点反馈；台词仍然限流，避免两只挨着一直叭叭。
+                        double push = Math.Max(pushA, pushB);
+                        bool hard = push >= 450;
+                        if ((now - a.LastBumpAt).TotalSeconds >= 0.8
+                            && (now - b.LastBumpAt).TotalSeconds >= 0.8)
+                        {
+                            a.LastBumpAt = now;
+                            b.LastBumpAt = now;
+                            a.SetEmotion("startle", hard ? 1.8 : 0.9);
+                            b.SetEmotion("angry", hard ? 2.2 : 1.0);
+                            if (a.IsPetPack && a.HasPackState("bump")) a.PlayPackOneShot("bump", hard ? 1.1 : 0.8);
+                            if (b.IsPetPack && b.HasPackState("bump")) b.PlayPackOneShot("bump", hard ? 1.1 : 0.8);
+                            a.PlayFx("puff", 0.35, dirX * a.Width * 0.35, dirY * a.Height * 0.35);
+                            b.PlayFx("puff", 0.35, -dirX * b.Width * 0.35, -dirY * b.Height * 0.35);
+                        }
+                        if (hard && (now - lastBumpQuipAt).TotalSeconds > 9 && Program.Rng.NextDouble() < 0.7)
+                        {
+                            string quip = QuipFor("bump");
+                            if (!string.IsNullOrEmpty(quip))
+                            {
+                                lastBumpQuipAt = now;
+                                ShowBubbleText(pushB >= pushA ? b : a, quip);
+                            }
                         }
                     }
                 }
+                if (!passTouched) break;
             }
             return touched;
         }
@@ -582,19 +653,6 @@ namespace BalancePet
                 state = "walk";
                 rate = Math.Max(0.6, pet.SpeedFactor);
             }
-            else if (pet.Mode == "edge")
-            {
-                if (pet.IsPetPack)
-                {
-                    string edgeState = pet.HasPackState("edge") ? "edge" : "walk";
-                    state = pet.Tuck >= 0.5 && pet.HasPackState("peek") ? "peek" : edgeState;
-                }
-                else
-                {
-                    state = pet.Tuck >= 0.5 ? "peek" : "walk";
-                }
-                rate = 1.3;
-            }
             else if (pet.Mode == "thrown")
             {
                 if (!pet.IsPetPack) state = "spin";
@@ -614,61 +672,8 @@ namespace BalancePet
                 state = "sleep";
                 rate = 0.35;
             }
-            else if (pet.EdgeHidden)
-            {
-                if (!pet.IsPetPack) state = "peek";
-                else if (pet.HasPackState("peek")) state = "peek";
-                else state = pet.HasPackState("edge") ? "edge" : "idle";
-                rate = 0.7;
-            }
             pet.SetAnimState(state);
             pet.Advance(dt, rate);
-        }
-
-        /// <summary>
-        /// Edge-hide transition: the pet squeezes itself against the screen edge (narrower
-        /// window, whole sprite compressed) instead of being clipped by the screen border.
-        /// </summary>
-        private void UpdateEdgeSlide(PetWindow pet, DateTime now, double dt)
-        {
-            double step = dt / 0.45;
-            if (pet.Tuck < pet.TargetTuck) pet.Tuck = Math.Min(pet.TargetTuck, pet.Tuck + step);
-            else if (pet.Tuck > pet.TargetTuck) pet.Tuck = Math.Max(pet.TargetTuck, pet.Tuck - step);
-            pet.ApplyTuck(pet.Tuck);
-
-            ScreenArea area = ScreenArea.ForPoint(pet.EdgeShownX + pet.BaseWidth / 2, pet.EdgeShownY + pet.BaseHeight / 2);
-            double tuckX = pet.EdgeShownX;
-            double tuckY = pet.EdgeShownY;
-            // 收进去 = 整只滑到屏幕外面，只在屏幕边上留一条（不做压缩变形）。
-            // 留多少按贴边方向的尺寸取比例：留得太少只剩一条缝，多了才看得清是"头探出来"。
-            double sliverRatio = cfg.GetNumberAt("edgeHide.sliverRatio", 0.32);
-            if (sliverRatio < 0.04) sliverRatio = 0.04;
-            if (sliverRatio > 0.8) sliverRatio = 0.8;
-            double sideSize = (pet.EdgeSide == "left" || pet.EdgeSide == "right") ? pet.Width : pet.Height;
-            double sliver = Math.Round(sideSize * sliverRatio);
-            if (sliver < 10) sliver = 10;
-            if (pet.EdgeSide == "left") tuckX = area.Left - pet.Width + sliver;
-            else if (pet.EdgeSide == "right") tuckX = area.Right - sliver;
-            else if (pet.EdgeSide == "top") tuckY = area.Top - pet.Height + sliver;
-            else if (pet.EdgeSide == "bottom") tuckY = area.Bottom - sliver;
-            // 落位回弹/呼吸：往屏幕里外挪几像素（TuckOffset 正值 = 更深）
-            if (pet.EdgeSide == "left") tuckX -= pet.TuckOffset;
-            else if (pet.EdgeSide == "right") tuckX += pet.TuckOffset;
-            else if (pet.EdgeSide == "top") tuckY -= pet.TuckOffset;
-            else if (pet.EdgeSide == "bottom") tuckY += pet.TuckOffset;
-            double eased = pet.Tuck * pet.Tuck * (3 - 2 * pet.Tuck);   // 缓入缓出，滑动不愣
-            pet.X = pet.EdgeShownX + (tuckX - pet.EdgeShownX) * eased;
-            pet.Y = pet.EdgeShownY + (tuckY - pet.EdgeShownY) * eased;
-            pet.ApplyPosition();
-
-            if (Math.Abs(pet.Tuck - pet.TargetTuck) > 0.001) return;
-
-            bool hidden = pet.TargetTuck >= 0.999;
-            if (hidden) pet.EdgeHidden = true;
-            else if (pet.TargetTuck <= 0.001) pet.EdgeHidden = false;
-            pet.OnTuckSettled(hidden);   // 回弹一下（收进去时再喷一小团灰）
-            pet.Mode = "idle";
-            ScheduleEdgeHide(pet, now);
         }
 
         // ------------------------------------------------------------ 动作动画
@@ -781,19 +786,9 @@ namespace BalancePet
                     }
                 case "peek":
                     {
-                        double out1 = Math.Min(1, p / 0.35);
-                        double back2 = p > 0.65 ? Math.Min(1, (p - 0.65) / 0.35) : 0;
-                        double amount = Math.Max(0, out1 - back2);
-                        ScreenArea area = ScreenArea.ForPoint(pet.X + pet.Width / 2, pet.Y + pet.Height / 2);
-                        bool towardsLeft = pet.ActionOriginX + pet.Width / 2 < (area.Left + area.Right) / 2;
-                        double peekRatio = cfg.GetNumberAt("edgeHide.sliverRatio", 0.32);
-                        if (peekRatio < 0.04) peekRatio = 0.04;
-                        if (peekRatio > 0.8) peekRatio = 0.8;
-                        double sliverPeek = Math.Max(10, Math.Round(pet.Width * peekRatio));
-                        double hidden = towardsLeft ? area.Left - pet.Width + sliverPeek : area.Right - sliverPeek;
-                        pet.X = pet.ActionOriginX + (hidden - pet.ActionOriginX) * amount;
-                        pet.Bob.Y = -2 * Math.Abs(Math.Sin(8 * Math.PI * p)) * (1 - amount);
-                        pet.ApplyPosition();
+                        // 原地探头：只做一点侧向倾身，不再移动窗口或贴到屏幕边缘。
+                        pet.Bob.X = 18 * Math.Sin(Math.PI * p) * (pet.Facing >= 0 ? 1 : -1);
+                        pet.Bob.Y = -2 * Math.Abs(Math.Sin(4 * Math.PI * p));
                         break;
                     }
                 case "follow":
@@ -873,83 +868,45 @@ namespace BalancePet
             }
         }
 
-        // ------------------------------------------------------------ 贴边隐藏
-        private bool EdgeHideEnabled(PetWindow pet)
-        {
-            if (!cfg.GetFlagAt("edgeHide.enabled", true)) return false;
-            return !string.IsNullOrEmpty(pet.EdgeSide);
-        }
-
-        private void ScheduleEdgeHide(PetWindow pet, DateTime now)
-        {
-            if (!string.IsNullOrEmpty(pet.PinnedActionKey()))
-            {
-                pet.EdgeHideAt = DateTime.MaxValue;
-                return;
-            }
-            if (!EdgeHideEnabled(pet) || pet.EdgeHidden)
-            {
-                pet.EdgeHideAt = DateTime.MaxValue;
-                return;
-            }
-            double delay = cfg.GetNumberAt("edgeHide.delaySec", 10);
-            if (delay < 1) delay = 1;
-            pet.EdgeHideAt = now.AddSeconds(delay);
-        }
-
-        private void RevealPet(PetWindow pet)
-        {
-            // Also pull back a half-finished tuck: hovering must never let it finish hiding.
-            if (!pet.EdgeHidden && pet.Tuck < 0.05) return;
-            pet.StartEdgeSlide(false);
-            pet.EdgeHideAt = DateTime.MaxValue;
-        }
-
-        /// <summary>
-        /// Drops a stale edge attachment once the pet is no longer sitting against that edge
-        /// (e.g. it walked away or was clicked in the middle of the screen). Without this the
-        /// pet would later slide back to the remembered edge and tuck itself in.
-        /// </summary>
-        private static void RefreshEdgeAttachment(PetWindow pet)
-        {
-            if (string.IsNullOrEmpty(pet.EdgeSide)) return;
-            ScreenArea area = ScreenArea.ForPoint(pet.X + pet.Width / 2, pet.Y + pet.Height / 2);
-            bool attached =
-                (pet.EdgeSide == "left" && pet.X <= area.Left + 10) ||
-                (pet.EdgeSide == "right" && pet.X + pet.Width >= area.Right - 10) ||
-                (pet.EdgeSide == "top" && pet.Y <= area.Top + 10) ||
-                (pet.EdgeSide == "bottom" && pet.Y + pet.Height >= area.Bottom - 10);
-            if (!attached)
-            {
-                pet.EdgeSide = "";
-                pet.EdgeHideAt = DateTime.MaxValue;
-            }
-        }
-
         // ------------------------------------------------------------ 交互
         private void OnPetClicked(object sender, EventArgs e)
         {
             PetWindow pet = sender as PetWindow;
             if (pet == null) return;
-            bool snapped = pet.EdgeHidden || pet.Tuck > 0.01 || !string.IsNullOrEmpty(pet.EdgeSide);
-            if (snapped)
+            // 单击看余额时收起快捷面板，避免气泡和面板叠在一起。
+            if (quickPanel.IsShown) quickPanel.Hide();
+            if (pet.Minimized)
             {
-                // Snapped pets can still show pages, but never untuck or play a click action.
-                string edgeQuip = QuipFor(pet.Sleeping ? "sleep" : "greeting");
-                int edgePage = pet.PageIndex % PageCount();
-                pet.PageIndex = (edgePage + 1) % PageCount();
-                bubbleIsMessage = false;
-                bubbleIsAlert = false;
-                bubblePage = edgePage;
-                bubbleQuip = edgeQuip;
-                ShowView(pet, BuildPage(edgePage), BubbleSeconds());
+                Expand(pet);
                 return;
             }
-            RefreshEdgeAttachment(pet);   // a click stops it in place instead of re-attaching
-            ScheduleEdgeHide(pet, DateTime.UtcNow);
-            pet.SetEmotion("happy", 2.5);
+            if (focusActive)
+            {
+                ShowFocusBubble(pet);
+                return;
+            }
+            bubbleIsFocus = false;
+            DateTime clickNow = DateTime.UtcNow;
+            petClickCombo = (clickNow - lastPetClickAt).TotalSeconds <= 4.0 ? petClickCombo + 1 : 1;
+            lastPetClickAt = clickNow;
+            bool petting = petClickCombo >= 5;
+            if (petting)
+            {
+                petClickCombo = 0;
+                affection++;
+                cfg.Set("affection", "value", affection);
+                cfg.Save();
+            }
+            pet.SetEmotion(petting ? "shy" : "happy", petting ? 3.0 : 2.5);
             pet.PlayPackOneShot("click", 1.8);
-            string quip = QuipFor(pet.Sleeping ? "sleep" : "greeting");
+            if (petting)
+            {
+                pet.PlayFx("hearts", 2.0);
+                if (pet.HasPackState("shy")) pet.PlayPackOneShot("shy", 1.8);
+            }
+            string quip = petting
+                ? "被你摸到害羞了… 亲密度 +1（" + affection.ToString(CultureInfo.InvariantCulture) + "）"
+                : QuipFor(pet.Sleeping || idleSleeping ? "sleep" : "greeting");
             int page = pet.PageIndex % PageCount();
             pet.PageIndex = (page + 1) % PageCount();
             bubbleIsMessage = false;
@@ -961,16 +918,34 @@ namespace BalancePet
 
         private void OnPetContextRequested(object sender, EventArgs e)
         {
-            TogglePanel(sender as PetWindow);
-        }
-
-        private void OnPetHovered(object sender, EventArgs e)
-        {
-            // 悬停不再自动弹出：收起的桌宠只有被拖拽才会出来。
+            PetWindow pet = sender as PetWindow;
+            if (pet != null && pet.Minimized)
+            {
+                Expand(pet);
+                return;
+            }
+            // 全量设置面板开着时，右键桌宠仍然先把它收起（保持原来的关闭习惯）。
+            bool recentlyHidden = (DateTime.UtcNow - panel.LastHiddenAt).TotalMilliseconds < 350;
+            if (panel.IsVisible || recentlyHidden)
+            {
+                panel.HidePanel();
+                return;
+            }
+            // 右键桌宠会让快捷面板先失焦收起；同一次右键不要把刚收起的面板又弹开。
+            bool quickRecentlyHidden =
+                (DateTime.UtcNow - quickPanel.LastHiddenAt).TotalMilliseconds < 350;
+            if (quickPanel.IsShown || quickRecentlyHidden)
+            {
+                quickPanel.Hide();
+                return;
+            }
+            quickPanel.ShowFor(pet);
         }
 
         private void OnPetMoved(object sender, EventArgs e)
         {
+            // 用户开始拖动桌宠：快捷面板先收起，避免跟着跑或挡住拖拽。
+            if (quickPanel.IsShown) quickPanel.Hide();
             Bubble.Position(false);
         }
 
@@ -978,7 +953,9 @@ namespace BalancePet
         {
             PetWindow pet = sender as PetWindow;
             if (pet == null && Pets.Count > 0) pet = Pets[0];
-            if (pet == null) return;
+            if (pet == null || pet.Minimized) return;
+            // 滚轮改大小后快捷面板里的滑杆会过期，直接收起。
+            if (quickPanel.IsShown) quickPanel.Hide();
             double scale = pet.Scale;
             scale = up ? scale * 1.07 : scale / 1.07;
             pet.SetScale(scale, true);
@@ -989,32 +966,331 @@ namespace BalancePet
 
         public void ShowPanel()
         {
-            // Explicitly requested (--settings or the second-instance wake-up): keep the card
-            // open until it is closed, instead of hiding when it loses focus.
-            panel.Pinned = true;
-            panel.ShowFor(Pets.Count > 0 ? Pets[0] : null);
+            ShowPanel(Pets.Count > 0 ? Pets[0] : null);
         }
 
-        private void TogglePanel(PetWindow pet)
+        public void ShowPanel(PetWindow pet)
         {
-            // 面板开着时，右键任意一只桌宠都收起面板。这样贴边只露一条、
-            // 或者面板对应的那只已经被循环涨落换掉时，也不会出现关不掉的情况。
-            // 失焦自动隐藏会在右键事件之前发生，所以“刚隐藏”也要按关闭处理，
-            // 否则会出现收起后立刻又被右键重新打开。
-            bool recentlyHidden = (DateTime.UtcNow - panel.LastHiddenAt).TotalMilliseconds < 350;
-            if (panel.IsVisible || recentlyHidden)
+            // Explicitly requested (--settings, second-instance wake-up or the quick panel):
+            // keep the card open until it is closed, instead of hiding when it loses focus.
+            quickPanel.Hide();
+            panel.Pinned = true;
+            panel.ShowFor(pet);
+        }
+
+        /// <summary>把桌宠收成一个头像小圆标；单击图标展开。</summary>
+        public void Minimize(PetWindow pet)
+        {
+            if (pet == null && Pets.Count > 0) pet = Pets[0];
+            if (pet == null || pet.Minimized) return;
+            quickPanel.Hide();
+            Bubble.HideNow();
+            if (panel.IsVisible) panel.HidePanel();
+            pet.Minimize();
+        }
+
+        /// <summary>展开最小化头像。</summary>
+        public void Expand(PetWindow pet)
+        {
+            if (pet == null || !pet.Minimized) return;
+            pet.Expand();
+            pet.SetEmotion("happy", 1.6);
+        }
+
+        public bool FocusActive
+        {
+            get { return focusActive; }
+        }
+
+        public int FocusMinutes
+        {
+            get
             {
-                panel.HidePanel();
+                int minutes = (int)cfg.GetNumberAt("focus.minutes", 25);
+                if (minutes < 5) minutes = 5;
+                if (minutes > 120) minutes = 120;
+                return minutes;
+            }
+        }
+
+        public void SetFocusMinutes(int minutes)
+        {
+            if (minutes < 5) minutes = 5;
+            if (minutes > 120) minutes = 120;
+            cfg.Set("focus", "minutes", (double)minutes);
+            SyncDraftValue("focus", "minutes", (double)minutes);
+            cfg.Save();
+            if (tray != null) tray.RefreshMenu();
+            Log.Write("focus minutes=" + minutes.ToString(CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>开始/结束专注模式。专注期间桌宠不再随机走动，气泡显示倒计时。</summary>
+        public void ToggleFocus()
+        {
+            if (focusActive)
+            {
+                EndFocus(false);
                 return;
             }
-            if (pet != null) panel.ShowFor(pet);
+            if (Pets.Count == 0) return;
+            PetWindow pet = Pets[0];
+            if (pet.Minimized) pet.Expand();
+            quickPanel.Hide();
+            Bubble.HideNow();
+            if (panel.IsVisible) panel.HidePanel();
+            focusActive = true;
+            focusUntil = DateTime.UtcNow.AddMinutes(FocusMinutes);
+            bubbleIsFocus = true;
+            bubbleIsAlert = false;
+            bubbleIsMessage = false;
+            nextFocusBubbleAt = DateTime.UtcNow.AddSeconds(1);
+            foreach (PetWindow item in Pets)
+            {
+                if (item.Minimized) continue;
+                item.StopCurrentAction();
+                item.SetIdle();
+                item.NextWalkAt = DateTime.MaxValue;
+                item.NextActionAt = DateTime.MaxValue;
+            }
+            ShowFocusBubble(pet);
+            pet.SetEmotion("happy", 2.0);
+            Log.Write("focus start minutes=" + FocusMinutes.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private void EndFocus(bool completed)
+        {
+            focusActive = false;
+            bubbleIsFocus = false;
+            focusUntil = DateTime.MinValue;
+            PetWindow pet = Pets.Count > 0 ? Pets[0] : null;
+            if (pet != null)
+            {
+                if (completed)
+                {
+                    pet.PlayFx("confetti", 3.0);
+                    pet.SetEmotion("happy", 3.0);
+                    if (AllPetsMinimized && tray != null) tray.Notify("专注完成", "起来活动一下吧～");
+                    else ShowBubbleText(pet, "专注完成，起来活动一下吧～", 8);
+                    Log.Write("focus end completed");
+                }
+                else
+                {
+                    if (AllPetsMinimized && tray != null) tray.Notify("专注结束", "已结束专注");
+                    else ShowBubbleText(pet, "已结束专注", 5);
+                    Log.Write("focus end cancelled");
+                }
+            }
+            foreach (PetWindow item in Pets)
+            {
+                if (!item.Minimized) item.SetIdle();
+            }
+        }
+
+        private void ShowFocusBubble(PetWindow pet)
+        {
+            if (pet == null) return;
+            bubbleIsFocus = true;
+            bubbleIsAlert = false;
+            bubbleIsMessage = false;
+            TimeSpan left = focusUntil - DateTime.UtcNow;
+            int seconds = (int)Math.Max(1, left.TotalSeconds) + 5;
+            ShowView(pet, BuildFocusView(), seconds);
+        }
+
+        private BubbleView BuildFocusView()
+        {
+            TimeSpan left = focusUntil - DateTime.UtcNow;
+            if (left.TotalSeconds < 0) left = TimeSpan.Zero;
+            BubbleView view = new BubbleView();
+            view.Mode = "balance";
+            view.ShowPeak = false;
+            view.Label = "专注剩余";
+            view.Title = "专注中";
+            view.Big = ((int)left.TotalMinutes).ToString("00", CultureInfo.InvariantCulture)
+                + ":" + left.Seconds.ToString("00", CultureInfo.InvariantCulture);
+            view.BigSize = 28;
+            view.Sub = "先忙这一阵，结束我叫你";
+            view.Note = "单击桌宠可查看倒计时；在快捷面板可结束专注";
+            view.Source = "专注模式";
+            return view;
+        }
+
+        private bool IsIdleSleeping()
+        {
+            if (!cfg.GetFlag("sleep", "idleEnabled", true)) return false;
+            double minutes = cfg.GetNumber("sleep", "idleMinutes", 10);
+            if (minutes < 1) minutes = 1;
+            return Native.IdleSeconds() >= minutes * 60;
+        }
+
+        private void WelcomeBack()
+        {
+            if (Pets.Count == 0) return;
+            PetWindow pet = Pets[0];
+            pet.SetEmotion("happy", 3.0);
+            string quip = QuipFor("greeting");
+            if (!string.IsNullOrEmpty(quip)) ShowBubbleText(pet, quip, 6);
+            Log.Write("welcome back after idle");
+        }
+
+        private void HoldFocus()
+        {
+            foreach (PetWindow pet in Pets)
+            {
+                if (pet.Minimized) continue;
+                if (pet.Mode == "walk" || pet.Mode == "thrown")
+                {
+                    pet.VelocityX = 0;
+                    pet.VelocityY = 0;
+                    pet.SetIdle();
+                }
+                pet.NextWalkAt = DateTime.MaxValue;
+                pet.NextActionAt = DateTime.MaxValue;
+            }
+        }
+
+        public bool HotKeyEnabled
+        {
+            get { return cfg.GetFlagAt("tray.hotkey", true); }
+        }
+
+        public bool NotificationsEnabled
+        {
+            get { return cfg.GetFlagAt("tray.notify", true); }
+        }
+
+        public bool AllPetsMinimized
+        {
+            get
+            {
+                if (Pets.Count == 0) return false;
+                foreach (PetWindow pet in Pets)
+                {
+                    if (!pet.Minimized) return false;
+                }
+                return true;
+            }
+        }
+
+        public int CheckInStreak
+        {
+            get { return checkInStreak; }
+        }
+
+        public int Affection
+        {
+            get { return affection; }
+        }
+
+        /// <summary>主动摸一下桌宠：亲密度 +1，播放害羞/比心。</summary>
+        public void Pet(PetWindow pet)
+        {
+            if (pet == null && Pets.Count > 0) pet = Pets[0];
+            if (pet == null) return;
+            if (pet.Minimized) pet.Expand();
+            affection++;
+            cfg.Set("affection", "value", affection);
+            cfg.Save();
+            pet.SetEmotion("shy", 3.0);
+            pet.PlayFx("hearts", 2.0);
+            if (pet.HasPackState("shy")) pet.PlayPackOneShot("shy", 1.8);
+            ShowBubbleText(pet, "被你摸到害羞了… 亲密度 +1（"
+                + affection.ToString(CultureInfo.InvariantCulture) + "）", 5);
+            Log.Write("affection=" + affection.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private void RecordCheckIn()
+        {
+            string today = DataService.TodayKey();
+            string last = cfg.GetString("checkin", "lastDay", "");
+            int streak = (int)cfg.GetNumber("checkin", "streak", 0);
+            int best = (int)cfg.GetNumber("checkin", "best", 0);
+            if (string.Equals(last, today, StringComparison.Ordinal))
+            {
+                checkInStreak = streak;
+                return;
+            }
+            DateTime lastDate;
+            bool yesterday = DateTime.TryParseExact(last, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out lastDate)
+                && lastDate.Date == DataService.BeijingNow().Date.AddDays(-1);
+            streak = yesterday ? streak + 1 : 1;
+            if (streak > best) best = streak;
+            cfg.Set("checkin", "lastDay", today);
+            cfg.Set("checkin", "streak", streak);
+            cfg.Set("checkin", "best", best);
+            cfg.Save();
+            checkInStreak = streak;
+            Log.Write("checkin day=" + today + " streak=" + streak);
+            if (Pets.Count > 0 && cfg.GetFlag("checkin", "greet", true))
+            {
+                ShowBubbleText(Pets[0], "连续陪伴 " + streak.ToString(CultureInfo.InvariantCulture)
+                    + " 天，今天也省一点吧～", 6);
+            }
+        }
+
+        public string TrayStatusText()
+        {
+            Snapshot data = Data.Current;
+            ProviderState primary = data.Primary;
+            string text = "余额桌宠";
+            if (primary != null)
+            {
+                text += " · " + primary.Name;
+                if (primary.Balance.HasValue) text += " " + Fmt.Money(primary.Balance, primary.Currency);
+            }
+            RunwayInfo runway = CurrentRunway();
+            if (runway.HasData)
+            {
+                text += " · 续航约 " + Math.Ceiling(runway.Days).ToString("0", CultureInfo.InvariantCulture) + " 天";
+            }
+            return text;
+        }
+
+        public void ToggleAllMinimized()
+        {
+            if (Pets.Count == 0) return;
+            if (AllPetsMinimized)
+            {
+                foreach (PetWindow pet in Pets) pet.Expand();
+                return;
+            }
+            quickPanel.Hide();
+            Bubble.HideNow();
+            foreach (PetWindow pet in Pets) pet.Minimize();
+        }
+
+        public void ShowQuickPanel()
+        {
+            if (Pets.Count == 0) return;
+            PetWindow pet = Pets[0];
+            quickPanel.ShowFor(pet);
+        }
+
+        public void ToggleQuickPanel()
+        {
+            if (quickPanel.IsShown)
+            {
+                quickPanel.Hide();
+                return;
+            }
+            ShowQuickPanel();
+        }
+
+        public void ShowFullSettings()
+        {
+            ShowPanel(Pets.Count > 0 ? Pets[0] : null);
+        }
+
+        public void RefreshData()
+        {
+            Data.Refresh();
         }
 
         public void PerformAction(PetWindow pet, string key, bool speak)
         {
             if (pet == null && Pets.Count > 0) pet = Pets[0];
             if (pet == null) return;
-            if (pet.EdgeHidden) RevealPet(pet);
             if (pet.Mode == "walk")
             {
                 if (key == "random") key = PickWalkingAction(pet);
@@ -1081,6 +1357,53 @@ namespace BalancePet
                 guard++;
             }
             return picked;
+        }
+
+        /// <summary>两只空闲桌宠靠近时偶尔打个招呼、比个心，而不是只会互相撞开。</summary>
+        private void CheckPetInteraction(DateTime now)
+        {
+            if (Pets.Count < 2 || now < nextPetInteractionCheck) return;
+            nextPetInteractionCheck = now.AddSeconds(6);
+            for (int i = 0; i < Pets.Count; i++)
+            {
+                PetWindow a = Pets[i];
+                if (a.Minimized || a.Mode != "idle" || a.Action.Length > 0) continue;
+                for (int j = i + 1; j < Pets.Count; j++)
+                {
+                    PetWindow b = Pets[j];
+                    if (b.Minimized || b.Mode != "idle" || b.Action.Length > 0) continue;
+                    double ax = a.X + a.Width / 2;
+                    double ay = a.Y + a.Height / 2;
+                    double bx = b.X + b.Width / 2;
+                    double by = b.Y + b.Height / 2;
+                    double dx = bx - ax;
+                    double dy = by - ay;
+                    if (dx * dx + dy * dy > 240 * 240) continue;
+                    int low = Math.Min(a.Slot, b.Slot);
+                    int high = Math.Max(a.Slot, b.Slot);
+                    string key = low.ToString(CultureInfo.InvariantCulture) + ":" + high.ToString(CultureInfo.InvariantCulture);
+                    DateTime last;
+                    if (petInteractionAt.TryGetValue(key, out last) && (now - last).TotalSeconds < 45) continue;
+                    if (Program.Rng.NextDouble() > 0.35) return;
+                    petInteractionAt[key] = now;
+                    a.SetFacing(dx >= 0 ? 1 : -1);
+                    b.SetFacing(dx >= 0 ? -1 : 1);
+                    a.SetEmotion("happy", 2.6);
+                    b.SetEmotion("shy", 2.6);
+                    a.PlayFx("hearts", 1.8);
+                    if (a.HasPackState("greet")) a.PlayPackOneShot("greet", 1.5);
+                    else if (a.HasPackState("wave")) a.PlayPackOneShot("wave", 1.3);
+                    else if (!a.IsPetPack) a.StartAction("greet");
+                    if (b.HasPackState("greet")) b.PlayPackOneShot("greet", 1.5);
+                    else if (b.HasPackState("wave")) b.PlayPackOneShot("wave", 1.3);
+                    else if (!b.IsPetPack) b.StartAction("greet");
+                    string quip = QuipFor("greet");
+                    if (!string.IsNullOrEmpty(quip) && Program.Rng.NextDouble() < 0.55)
+                        ShowBubbleText(a, quip, 4);
+                    Log.Write("pet interaction " + key);
+                    return;
+                }
+            }
         }
 
         private bool AutoSplitDue(DateTime now)
@@ -1212,7 +1535,6 @@ namespace BalancePet
             Pets.Add(pet);
             pet.Show();
             pet.SetIdle();
-            ScheduleEdgeHide(pet, DateTime.UtcNow);
         }
 
         private int NextFreeCloneSlot()
@@ -1272,8 +1594,8 @@ namespace BalancePet
                     Slot = pet.Slot,
                     Role = pet.Role,
                     Scale = pet.Scale,
-                    X = pet.EdgeHidden ? pet.EdgeShownX : pet.X,
-                    Y = pet.EdgeHidden ? pet.EdgeShownY : pet.Y
+                    X = pet.X,
+                    Y = pet.Y
                 });
             }
             Pets.RemoveAt(Pets.Count - 1);
@@ -1293,7 +1615,7 @@ namespace BalancePet
         private void ShowBubbleText(PetWindow pet, string text, int seconds)
         {
             if (pet == null) return;
-            if (pet.EdgeHidden) RevealPet(pet);
+            bubbleIsFocus = false;
             bubbleIsMessage = true;
             bubbleIsAlert = false;
             messageTitle = "";
@@ -1319,6 +1641,7 @@ namespace BalancePet
         private void ShowAlert(PetWindow pet, string title, string text, string note)
         {
             if (pet == null) return;
+            bubbleIsFocus = false;
             pet.SetEmotion("worried", 8.0);
             bubbleIsMessage = true;
             bubbleIsAlert = true;
@@ -1331,6 +1654,8 @@ namespace BalancePet
             // 明细越长，气泡停得越久，够看完。
             int seconds = 8 + Math.Min(8, note.Length / 24);
             ShowView(pet, BuildAlertView(title, text, note), seconds);
+            if (AllPetsMinimized && tray != null)
+                tray.Notify(title, string.IsNullOrEmpty(note) ? text : text + "\n" + note);
         }
 
         private void ShowView(PetWindow pet, BubbleView view, int seconds)
@@ -1567,6 +1892,84 @@ namespace BalancePet
                 return view;
             }
 
+            if (page == "runway")
+            {
+                RunwayInfo runway = CurrentRunway();
+                view.Mode = "balance";
+                view.ShowPeak = false;
+                view.Label = "预计可用";
+                view.Title = (primary == null ? "余额" : primary.Name) + " 续航";
+                double warn = cfg.GetNumberAt("runway.warnDays", 7);
+                if (warn < 1) warn = 1;
+                if (!runway.HasData)
+                {
+                    view.Big = "数据不足";
+                    view.BigSize = 22;
+                    view.Sub = "多用几天后再看";
+                    view.Note = runway.Note;
+                    return view;
+                }
+                view.Big = "约 " + Math.Ceiling(runway.Days).ToString("0", CultureInfo.InvariantCulture) + " 天";
+                view.BigSize = 26;
+                view.BigColor = runway.Days <= warn ? "#e0433f"
+                    : (runway.Days <= 30 ? "#d88214" : "#2fa24c");
+                view.Sub = "日均 " + Fmt.Money(runway.Average, runway.Currency)
+                    + " · 预计 " + runway.EndDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 用完";
+                view.Note = runway.Note;
+                // 低续航已经由红色大数字提示；估算口径说明不再渲染成红色错误条，
+                // 避免在紧凑气泡里挤压「日均 / 预计用完」副行。
+                return view;
+            }
+
+            if (page == "week")
+            {
+                Dictionary<string, double> usageByDay = new Dictionary<string, double>(StringComparer.Ordinal);
+                foreach (DayUsage item in data.History)
+                {
+                    if (item != null && !string.IsNullOrEmpty(item.Day))
+                        usageByDay[item.Day] = item.Usage;
+                }
+                DateTime todayDate = DataService.BeijingNow().Date;
+                // 「本周」按自然周（周一至周日）统计，只算已经过去的天；
+                // 日均按本周已过天数摊，而不是只除以有记录的天数（否则漏记的日子会把日均抬高）。
+                int daysFromMonday = ((int)todayDate.DayOfWeek + 6) % 7;
+                DateTime weekStart = todayDate.AddDays(-daysFromMonday);
+                int elapsedDays = daysFromMonday + 1;
+                double total = 0;
+                double max = 0;
+                string maxDay = "";
+                int days = 0;
+                int overBudget = 0;
+                double budget = 0;
+                if (primary != null && data.Limits != null) data.Limits.Budget.TryGetValue(primary.Id, out budget);
+                for (int offset = 0; offset <= daysFromMonday; offset++)
+                {
+                    DateTime day = weekStart.AddDays(offset);
+                    string key = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    double value;
+                    if (!usageByDay.TryGetValue(key, out value)) continue;
+                    total += value;
+                    days++;
+                    if (value > max) { max = value; maxDay = key; }
+                    if (budget > 0 && value >= budget) overBudget++;
+                }
+                view.Mode = "balance";
+                view.ShowPeak = false;
+                view.Label = "本周已消耗（周一至今）";
+                view.Title = (primary == null ? "余额" : primary.Name) + " 本周";
+                view.Big = Fmt.Money(total, primary == null ? "CNY" : primary.Currency);
+                view.BigSize = 26;
+                view.Sub = days == 0 ? "本周还没有用量记录"
+                    : "日均 " + Fmt.Money(total / elapsedDays, primary == null ? "CNY" : primary.Currency)
+                        + (string.IsNullOrEmpty(maxDay) ? "" : " · 最高 " + Fmt.Money(max, primary.Currency) + "（"
+                            + maxDay.Substring(5) + "）");
+                view.Note = days == 0 ? "本周一至今还没有用量记录"
+                    : "本周一至今 " + elapsedDays.ToString(CultureInfo.InvariantCulture) + " 天"
+                        + "，有记录 " + days.ToString(CultureInfo.InvariantCulture) + " 天"
+                        + (budget > 0 ? "，超预算 " + overBudget.ToString(CultureInfo.InvariantCulture) + " 天" : "");
+                return view;
+            }
+
             if (page == "trend")
             {
                 view.Mode = "trend";
@@ -1705,6 +2108,9 @@ namespace BalancePet
             List<string> keys = new List<string>();
             keys.Add("balance");
             keys.Add("today");
+            if (data.Primary != null && data.Primary.Balance.HasValue)
+                keys.Add("runway");
+            if (data.Primary != null) keys.Add("week");
             if (data.History.Count > 0 && cfg.GetFlag("bubble", "trend", true))
                 keys.Add("trend");
             if (data.HasPeak) keys.Add("peak");
@@ -1731,6 +2137,12 @@ namespace BalancePet
                 }
             }
             return keys;
+        }
+
+        public RunwayInfo CurrentRunway()
+        {
+            int window = (int)cfg.GetNumberAt("runway.windowDays", 7);
+            return RunwayCalculator.Compute(Data.Current, window);
         }
 
         private int PageCount()
@@ -1857,6 +2269,7 @@ namespace BalancePet
                 if (lastPeak.HasValue && lastPeak.Value != data.IsPeak && Pets.Count > 0)
                 {
                     string text = data.IsPeak ? "转标准价了，价格 ×2，悠着点烧" : "转优惠价啦，半价";
+                    bubbleIsFocus = false;
                     bubbleIsMessage = true;
                     bubbleIsAlert = false;
                     messageTitle = "";
@@ -1867,6 +2280,8 @@ namespace BalancePet
                 lastPeak = data.IsPeak;
             }
             CheckAlerts(data);
+            TrackTopUp(data);
+            if (tray != null) tray.UpdateStatus(TrayStatusText());
             if (Bubble.Visibility == Visibility.Visible)
             {
                 Bubble.UpdateFrom(BuildActiveBubbleView());
@@ -1897,9 +2312,43 @@ namespace BalancePet
             Data.Refresh();
         }
 
+        /// <summary>主平台余额比上次刷新变多时演出一次（充值/退款到账）。</summary>
+        private void TrackTopUp(Snapshot data)
+        {
+            ProviderState primary = data.Primary;
+            if (primary == null || !primary.Ok || !primary.Balance.HasValue)
+            {
+                lastPrimaryBalance = null;
+                lastBalanceProviderId = primary == null ? "" : primary.Id;
+                return;
+            }
+            if (lastPrimaryBalance.HasValue && lastBalanceProviderId == primary.Id)
+            {
+                double delta = primary.Balance.Value - lastPrimaryBalance.Value;
+                if (delta > 0.01)
+                {
+                    PetWindow pet = Pets.Count > 0 ? Pets[0] : null;
+                    if (pet != null)
+                    {
+                        pet.PlayFx("confetti", 3.0);
+                        pet.SetEmotion("happy", 3.0);
+                        string message = "余额 + " + Fmt.Money(delta, primary.Currency) + "，回血成功！";
+                        if (AllPetsMinimized && tray != null) tray.Notify("余额到账", message);
+                        else ShowBubbleText(pet, message, 6);
+                    }
+                    Log.Write("topup detected +" + delta.ToString("0.00", CultureInfo.InvariantCulture)
+                        + " " + primary.Id);
+                }
+            }
+            lastPrimaryBalance = primary.Balance.Value;
+            lastBalanceProviderId = primary.Id;
+        }
+
         private BubbleView BuildActiveBubbleView()
         {
             Bubble.ApplyStyle(cfg);
+            if (focusActive && bubbleIsFocus && !bubbleIsAlert && !bubbleIsMessage)
+                return BuildFocusView();
             if (bubbleIsAlert) return BuildAlertView(alertTitle, alertText, alertNote);
             if (bubbleIsMessage) return BuildMessageView(bubbleQuip);
             return BuildPage(bubblePage);
@@ -1953,6 +2402,27 @@ namespace BalancePet
                     }
                 }
             }
+            RunwayInfo runway = CurrentRunway();
+            ProviderState primaryProvider = data.Primary;
+            double warnDays = cfg.GetNumberAt("runway.warnDays", 7);
+            if (warnDays < 1) warnDays = 1;
+            string runwayKey = "runway|" + (primaryProvider == null ? "" : primaryProvider.Id) + "|" + day;
+            bool runwayHit = primaryProvider != null && primaryProvider.Ok && runway.HasData
+                && runway.Days <= warnDays;
+            if (runwayHit && !runwayLatched.Contains(runwayKey))
+            {
+                runwayLatched.Add(runwayKey);
+                headlines.Add("约 " + Math.Ceiling(runway.Days).ToString("0", CultureInfo.InvariantCulture) + " 天");
+                titles.Add(primaryProvider.Name + " 续航预警");
+                notes.Add(primaryProvider.Name + " 余额 " + Fmt.Money(runway.Balance, runway.Currency)
+                    + "，日均 " + Fmt.Money(runway.Average, runway.Currency)
+                    + "，预计 " + runway.EndDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 用完");
+            }
+            else if (!runwayHit)
+            {
+                runwayLatched.Remove(runwayKey);
+            }
+
             // 套餐额度：5 小时 / 7 天窗口用量到阈值也提醒（窗口自己会重置，掉回阈值下就能再次提醒）
             if (limits.QuotaOn)
             {
@@ -2003,8 +2473,7 @@ namespace BalancePet
             foreach (PetWindow pet in Pets)
             {
                 Dictionary<string, object> node = new Dictionary<string, object>();
-                double x = pet.EdgeHidden ? pet.EdgeShownX : pet.X;
-                node["x"] = Math.Round(x);
+                node["x"] = Math.Round(pet.X);
                 node["y"] = Math.Round(pet.Y);
                 list.Add(node);
             }
@@ -2018,9 +2487,15 @@ namespace BalancePet
             Quitting = true;
             SavePositions();
             Data.Stop();
+            quickPanel.Hide();
             panel.HidePanel();
             Bubble.HideNow();
             foreach (PetWindow pet in Pets) pet.Close();
+            if (tray != null)
+            {
+                tray.Dispose();
+                tray = null;
+            }
             Application app = Application.Current;
             if (app != null) app.Shutdown();
         }

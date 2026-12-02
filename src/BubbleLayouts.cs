@@ -44,7 +44,7 @@ namespace BalancePet
         private static readonly BubbleLayoutSpec[] LayoutItems = new BubbleLayoutSpec[]
         {
             Make("minimal", "极简", 210, 156, false, false, 0),
-            Make("compact", "紧凑", 228, 166, false, true, 4),
+            Make("compact", "紧凑", 228, 186, false, true, 4),
             Make("standard", "原版", 228, 220, true, true, 4),
             Make("dashboard", "数据面板", 248, 246, true, true, 6),
             Make("wide", "宽屏", 286, 188, true, true, 4)

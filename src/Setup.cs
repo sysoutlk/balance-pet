@@ -16,9 +16,9 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("余额桌宠安装程序")]
 [assembly: AssemblyProduct("余额桌宠")]
 [assembly: AssemblyDescription("余额桌宠安装程序")]
-[assembly: AssemblyVersion("1.2.7.0")]
-[assembly: AssemblyFileVersion("1.2.7.0")]
-[assembly: AssemblyInformationalVersion("1.2.7")]
+[assembly: AssemblyVersion("1.2.8.0")]
+[assembly: AssemblyFileVersion("1.2.8.0")]
+[assembly: AssemblyInformationalVersion("1.2.8")]
 
 internal static class Setup
 {

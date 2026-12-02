@@ -303,22 +303,24 @@ namespace BalancePet
             else
             {
                 request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
-                request.Headers.TryAddWithoutValidation("User-Agent", "balance-pet/1.1");
+                request.Headers.TryAddWithoutValidation("User-Agent", "balance-pet/" + Program.Version);
             }
-            HttpResponseMessage response = client.SendAsync(request).Result;
-            string body = response.Content.ReadAsStringAsync().Result;
-            if (!response.IsSuccessStatusCode)
+            using (HttpResponseMessage response = client.SendAsync(request).Result)
             {
-                int code = (int)response.StatusCode;
-                string message;
-                if (code == 401 || code == 403) message = "密钥无效或权限不足";
-                else if (code == 404) message = "接口不存在";
-                else if (code == 429) message = "请求过于频繁，稍后再试";
-                else if (code == 451) message = "网络出口被服务方限制（HTTP 451），请更换线路/节点或设置 network.proxy";
-                else message = "请求失败";
-                throw new ProviderException("HTTP " + code + " · " + message, body);
+                string body = response.Content.ReadAsStringAsync().Result;
+                if (!response.IsSuccessStatusCode)
+                {
+                    int code = (int)response.StatusCode;
+                    string message;
+                    if (code == 401 || code == 403) message = "密钥无效或权限不足";
+                    else if (code == 404) message = "接口不存在";
+                    else if (code == 429) message = "请求过于频繁，稍后再试";
+                    else if (code == 451) message = "网络出口被服务方限制（HTTP 451），请更换线路/节点或设置 network.proxy";
+                    else message = "请求失败";
+                    throw new ProviderException("HTTP " + code + " · " + message, body);
+                }
+                return body;
             }
-            return body;
         }
 
         private static string Safe(string value)

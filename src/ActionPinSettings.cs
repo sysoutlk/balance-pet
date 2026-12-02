@@ -38,13 +38,18 @@ namespace BalancePet
             return builtinPool != null && builtinPool.Contains(key) ? key : "";
         }
 
-        public static void Set(Config cfg, string role, string action, bool enabled)
+        public static Dictionary<string, object> Item(string action, bool enabled)
         {
-            if (cfg == null) return;
             Dictionary<string, object> item = new Dictionary<string, object>();
             item["enabled"] = enabled;
             item["action"] = enabled ? (action ?? "") : "";
-            cfg.Set(Section, RoleKey(role), item);
+            return item;
+        }
+
+        public static void Set(Config cfg, string role, string action, bool enabled)
+        {
+            if (cfg == null) return;
+            cfg.Set(Section, RoleKey(role), Item(action, enabled));
         }
     }
 }

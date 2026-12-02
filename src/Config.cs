@@ -15,7 +15,15 @@ namespace BalancePet
 {
     internal static class Json
     {
-        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+        // 余额/套餐查询会并行跑多个线程，共享一个 JavaScriptSerializer 实例
+        // 不能保证线程安全，这里按线程各留一份（创建成本远低于反序列化）。
+        [ThreadStatic]
+        private static JavaScriptSerializer serializer;
+
+        private static JavaScriptSerializer Serializer
+        {
+            get { return serializer ?? (serializer = new JavaScriptSerializer()); }
+        }
 
         public static Dictionary<string, object> ReadObject(string path)
         {
@@ -243,13 +251,17 @@ namespace BalancePet
     internal static class Http
     {
         private static readonly Dictionary<string, HttpClient> cache = new Dictionary<string, HttpClient>();
+        private static readonly object cacheLock = new object();
 
         public static HttpClient For(Config cfg, int timeoutSeconds)
         {
             string proxy = cfg == null ? "" : cfg.GetStringAt("network.proxy", "");
             string key = proxy + "|" + timeoutSeconds;
             HttpClient existing;
-            if (cache.TryGetValue(key, out existing)) return existing;
+            lock (cacheLock)
+            {
+                if (cache.TryGetValue(key, out existing)) return existing;
+            }
             try
             {
                 System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
@@ -275,7 +287,16 @@ namespace BalancePet
             }
             HttpClient client = new HttpClient(handler);
             client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
-            cache[key] = client;
+            lock (cacheLock)
+            {
+                // 并发的首个请求可能已经建好同一个 key：复用先到的，丢掉自己这份。
+                if (cache.TryGetValue(key, out existing))
+                {
+                    client.Dispose();
+                    return existing;
+                }
+                cache[key] = client;
+            }
             return client;
         }
     }
@@ -534,6 +555,7 @@ namespace BalancePet
             SetDefault("weather", "longitude", 0.0);
             SetDefault("ui", "title", "余额桌宠");   // 设置卡片标题（应用是多平台的，默认用通用名）
             SetDefault("ui", "theme", "system");     // 设置卡片自身的深浅主题，与气泡独立
+            SetDefault("ui", "petTopmost", true);    // 桌宠/气泡始终置顶（定时重新声明，防止被别的置顶窗口盖住）
             SetDefault("frames", "activePerSecond", 25.0);   // 动作/散步时的帧率（高性能可拉到 60~120）
             SetDefault("frames", "idlePerSecond", 4.0);      // 闲置时的帧率（省电）
             SetDefault("fx", "enabled", true);               // 特效层（烟花/爱心/闪光/撒花）
@@ -651,31 +673,27 @@ namespace BalancePet
             }
             SetDefault("walk", "marginPx", 12.0);
             SetDefault("walk", "flip", true);
-            SetDefault("snap", "enabled", true);
-            SetDefault("snap", "auto", false);   // 默认只有手动拖到边缘才贴边
-            SetDefault("snap", "distancePx", 56.0);
-            SetDefault("snap", "marginPx", 6.0);
-            // 旧默认吸附距离 140px 太灵敏：没手动改过的一并迁到 56px。
-            if (GetNumberAt("snap.version", 1) < 2)
-            {
-                if (Math.Abs(GetNumberAt("snap.distancePx", 140) - 140) < 0.5) SetAt("snap.distancePx", 56.0);
-                SetAt("snap.version", 2.0);
-                Save();   // 迁移结果落盘，下次启动不再重复迁移
-            }
             SetDefault("throw", "frictionPerSec", 0.35);
             SetDefault("throw", "bounce", 0.55);
             SetDefault("throw", "stopSpeedPxPerSec", 40.0);
             SetDefault("throw", "minSpeedPxPerSec", 900.0);   // 低于这个速度松手 = 放下，不抛出
             SetDefault("throw", "carryFactor", 0.72);        // 撞到别的桌宠时，递出去的动量比例
-            SetDefault("pets", "collide", true);             // 多桌宠互相碰撞 / 被撞的会被带着滑一程
+            SetDefault("", "petsCollide", true);             // 多桌宠互相碰撞 / 被撞的会被带着滑一程
             SetDefault("sleep", "enabled", true);
             SetDefault("sleep", "fromHour", 23);
             SetDefault("sleep", "toHour", 7);
-            SetDefault("edgeHide", "enabled", true);
-            SetDefault("edgeHide", "delaySec", 10.0);
-            SetDefault("edgeHide", "peekPx", 14.0);
-            // 收进去后在屏幕边上留多少：按贴边方向的尺寸取比例（0.32 = 留 32%，能看清头）
-            SetDefault("edgeHide", "sliverRatio", 0.32);
+            SetDefault("sleep", "idleEnabled", true);       // 离开电脑一段时间自动睡
+            SetDefault("sleep", "idleMinutes", 10.0);
+            SetDefault("runway", "windowDays", 7.0);        // 续航估算用最近几天的记录
+            SetDefault("runway", "warnDays", 7.0);          // 低于这个天数提醒
+            SetDefault("focus", "minutes", 25.0);           // 专注模式默认时长
+            SetDefault("tray", "hotkey", true);             // Ctrl+Alt+B 唤起快捷面板
+            SetDefault("tray", "notify", true);             // 最小化时用托盘气泡发提醒
+            SetDefault("checkin", "lastDay", "");
+            SetDefault("checkin", "streak", 0.0);
+            SetDefault("checkin", "best", 0.0);
+            SetDefault("checkin", "greet", true);
+            SetDefault("affection", "value", 0.0);
             SetDefault("clones", "auto", true);
             SetDefault("clones", "max", 6.0);
             SetDefault("clones", "min", 1.0);

@@ -50,6 +50,8 @@ namespace BalancePet
         public FrameworkElement Visual { get { return host; } }
         public string CurrentClip { get { return current == null ? "" : current.Name; } }
         public string CurrentState { get { return state; } }
+        /// <summary>当前显示的帧（碰撞盒用；交叉淡入时取 A 层即可）。</summary>
+        public BitmapSource CurrentFrame { get { return layerA.Source as BitmapSource; } }
 
         private void LoadInitial()
         {

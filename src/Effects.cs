@@ -91,6 +91,7 @@ namespace BalancePet
         public const double WindowSize = 420;
         private readonly FxCanvas canvas = new FxCanvas();
         private Window window;
+        public bool Topmost = true;   // 跟随桌宠的「始终置顶」设置
         private readonly List<Particle> particles = new List<Particle>();
         private readonly Random rng = new Random();
         private string mode = "";
@@ -117,7 +118,7 @@ namespace BalancePet
                 window.WindowStyle = WindowStyle.None;
                 window.AllowsTransparency = true;
                 window.Background = null;
-                window.Topmost = true;
+                window.Topmost = Topmost;
                 window.ShowInTaskbar = false;
                 window.ShowActivated = false;
                 window.ResizeMode = ResizeMode.NoResize;
@@ -142,6 +143,8 @@ namespace BalancePet
             burstTimer = 0.35;
             spawnX = dx;
             spawnY = dy;
+            // 已有窗口也要跟随最新开关（切换「始终置顶」后不必等下次重建）。
+            window.Topmost = Topmost;
             if (!window.IsVisible) window.Show();
             canvas.InvalidateVisual();
         }
