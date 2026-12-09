@@ -185,6 +185,7 @@ namespace BalancePet
         private TextBlock statusText;
         private TextBlock runwayText;
         private Button focusBtn;
+        private Button sleepBtn;
         private ComboBox focusCombo;
         private readonly List<int> focusMinuteValues = new List<int>();
         private readonly List<string> roleValues = new List<string>();
@@ -490,6 +491,37 @@ namespace BalancePet
                 Hide();
             };
             stack.Children.Add(focusBtn);
+
+            // 对齐 dsh-pet 右键菜单的「睡觉 / 起来」与「回到初始位置」。
+            Grid life = new Grid();
+            life.Margin = new Thickness(0, 0, 0, 2);
+            life.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            life.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            sleepBtn = MakeButton("睡觉", 96, styles["Mini"] as Style);
+            sleepBtn.Height = 28;
+            sleepBtn.Margin = new Thickness(0, 0, 3, 0);
+            sleepBtn.ToolTip = "手动打个盹；再点「起来」唤醒。作息与离开自动睡觉仍按设置页执行";
+            AutomationProperties.SetAutomationId(sleepBtn, "QuickSleep");
+            sleepBtn.Click += delegate
+            {
+                engine.ToggleManualSleep();
+                UpdateControls();
+            };
+            life.Children.Add(sleepBtn);
+            Button homeBtn = MakeButton("回原位", 96, styles["Mini"] as Style);
+            homeBtn.Height = 28;
+            homeBtn.Margin = new Thickness(3, 0, 0, 0);
+            homeBtn.ToolTip = "把桌宠放回启动时的默认位置（主屏右下角）";
+            AutomationProperties.SetAutomationId(homeBtn, "QuickHome");
+            homeBtn.Click += delegate
+            {
+                engine.SendPetHome(TargetPet());
+                Hide();
+            };
+            Grid.SetColumn(homeBtn, 1);
+            life.Children.Add(homeBtn);
+            stack.Children.Add(life);
+
             Button petBtn = MakeButton("摸摸头 +1", 200, styles["Mini"] as Style);
             petBtn.Height = 28;
             petBtn.Margin = new Thickness(0, 0, 0, 2);
@@ -507,6 +539,7 @@ namespace BalancePet
             actions.Margin = new Thickness(0, 4, 0, 0);
             actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Button refresh = MakeButton("刷新余额", 84, styles["Mini"] as Style);
             refresh.Click += delegate
             {
@@ -514,12 +547,23 @@ namespace BalancePet
                 FlashStatus("已请求刷新余额…");
             };
             actions.Children.Add(refresh);
+            Button whisper = MakeButton("碎碎念", 54, styles["Mini"] as Style);
+            whisper.Margin = new Thickness(0, 0, 4, 0);
+            whisper.ToolTip = "让桌宠说一句台词（本地台词库）";
+            AutomationProperties.SetAutomationId(whisper, "QuickWhisper");
+            whisper.Click += delegate
+            {
+                Hide();
+                engine.SayQuip(TargetPet());
+            };
+            Grid.SetColumn(whisper, 1);
+            actions.Children.Add(whisper);
             Button quit = MakeButton("退出", 54, styles["Mini"] as Style);
             quit.Foreground = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
             quit.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
             quit.BorderThickness = new Thickness(1);
             quit.Click += delegate { ConfirmQuit(); };
-            Grid.SetColumn(quit, 1);
+            Grid.SetColumn(quit, 2);
             actions.Children.Add(quit);
             stack.Children.Add(actions);
 
@@ -720,6 +764,10 @@ namespace BalancePet
                         ? "结束专注"
                         : "专注 " + engine.FocusMinutes.ToString(CultureInfo.InvariantCulture) + " 分钟";
                 }
+                if (sleepBtn != null)
+                {
+                    sleepBtn.Content = engine.ManualSleeping ? "起来" : "睡觉";
+                }
                 statusText.Text = "";
             }
             finally
@@ -793,10 +841,15 @@ namespace BalancePet
         {
             PetWindow pet = TargetPet();
             if (pet == null) return;
-            double px = pet.X;
-            double py = pet.Y;
-            double pw = pet.Width;
-            double ph = pet.Height;
+            // 面板贴着可见身体，不用整窗：素材自带的透明边距不算，否则面板会和桌宠隔开一截。
+            // 最小化时整个小圆标都是可见的，按整窗对齐。
+            Rect hit = pet.Minimized
+                ? new Rect(pet.X, pet.Y, pet.Width, pet.Height)
+                : pet.HitRect;
+            double px = hit.Left;
+            double py = hit.Top;
+            double pw = hit.Width;
+            double ph = hit.Height;
             ScreenArea area = ScreenArea.ForPoint(px + pw / 2, py + ph / 2);
             if (scroller != null)
             {

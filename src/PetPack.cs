@@ -331,6 +331,52 @@ namespace BalancePet
             return !string.IsNullOrEmpty(name) && Actions.TryGetValue(name, out action) ? action : null;
         }
 
+        /// <summary>
+        /// 老包没有 sleep 状态时，从动作里挑一个睡觉/小憩类的动作补成 sleep 状态。
+        /// 不补的话 SetState("sleep") 会回落到 idle，看起来像「点了睡觉没反应」。
+        /// </summary>
+        public bool EnsureSleepState()
+        {
+            List<string> existing;
+            if (States.TryGetValue("sleep", out existing) && existing != null && existing.Count > 0) return true;
+            if (Actions.Count == 0) return false;
+            string bestKey = null;
+            int bestScore = 0;
+            foreach (string key in ActionOrder)
+            {
+                PackAction action;
+                if (!Actions.TryGetValue(key, out action) || action == null) continue;
+                int score = SleepScore(key + " " + action.Label);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestKey = key;
+                }
+            }
+            if (bestKey == null) return false;
+            PackAction chosen = Actions[bestKey];
+            if (chosen.Clips == null || chosen.Clips.Count == 0) return false;
+            States["sleep"] = new List<string>(chosen.Clips);
+            foreach (string clipName in chosen.Clips)
+            {
+                PackClip clip;
+                if (Clips.TryGetValue(clipName, out clip) && clip != null) clip.Loop = true;
+            }
+            Log.Write("pack sleep state <- action " + bestKey);
+            return true;
+        }
+
+        private static int SleepScore(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            text = text.ToLowerInvariant();
+            if (text.Contains("小憩") || text.Contains("沉眠") || text.Contains("睡觉")
+                || text.Contains("睡眠") || text.Contains("sleep")) return 3;
+            if (text.Contains("睡") || text.Contains("眠") || text.Contains("憩")) return 2;
+            if (text.Contains("趴") || text.Contains("躺") || text.Contains("lie")) return 1;
+            return 0;
+        }
+
         public List<string> ActionKeys()
         {
             List<string> keys = new List<string>();

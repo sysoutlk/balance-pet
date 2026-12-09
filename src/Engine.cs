@@ -49,6 +49,7 @@ namespace BalancePet
         private readonly HashSet<string> runwayLatched = new HashSet<string>();
         private bool wasIdleSleeping;
         private bool idleSleeping;
+        private bool manualSleeping;   // 快捷面板「睡觉」：手动打的盹，醒来即清除
         private double? lastPrimaryBalance;
         private string lastBalanceProviderId = "";
         private DateTime focusUntil = DateTime.MinValue;
@@ -228,10 +229,21 @@ namespace BalancePet
             }
             MaintainTopmost(now);
 
-            // 帧率可调：动作/拖动/扔出去时按 frames.activePerSecond，闲下来按 frames.idlePerSecond
-            TimeSpan interval = active
-                ? FrameInterval("frames.activePerSecond", 25, 4)
-                : FrameInterval("frames.idlePerSecond", 4, 4);
+            // 帧率可调：拖动跟手按显示器刷新率（上限 120Hz），动作/扔出去按活动帧率，闲下来按空闲帧率。
+            TimeSpan interval;
+            if (AnyDragActive())
+            {
+                int hz = Native.RefreshRate();
+                if (hz < 30) hz = 30;
+                if (hz > 120) hz = 120;
+                interval = TimeSpan.FromMilliseconds(Math.Round(1000.0 / hz));
+            }
+            else
+            {
+                interval = active
+                    ? FrameInterval("frames.activePerSecond", 25, 4)
+                    : FrameInterval("frames.idlePerSecond", 4, 4);
+            }
             if (timer.Interval != interval) timer.Interval = interval;
 
             if ((now - lastPositionSave).TotalSeconds >= 30)
@@ -294,34 +306,53 @@ namespace BalancePet
                 return;
             }
             double speed = cfg.GetNumber("walk", "speedPxPerSec", 72);
-            bool sleeping = pet.Sleeping || idleSleeping;
+            bool sleeping = pet.Sleeping || idleSleeping || manualSleeping;
             bool pinnedMode = !focusActive && !idleSleeping && !string.IsNullOrEmpty(pet.PinnedActionKey());
             AdvanceFrames(pet, dt, sleeping);
+            // 落地 Q 弹衰减：正在播放动作时让位给动作动画（动作不写 Squash 的话要复位）。
+            if (string.IsNullOrEmpty(pet.Action)) pet.UpdateImpactSquash(now);
+            else pet.ResetImpactSquash();
 
             if (pet.Mode == "drag")
             {
                 pet.Bob.Y = 0;
+                pet.UpdateDrag(dt);
                 return;
             }
 
             if (pet.Mode == "thrown")
             {
-                double friction = cfg.GetNumber("throw", "frictionPerSec", 0.35);
-                double bounce = cfg.GetNumber("throw", "bounce", 0.55);
+                // 抛掷物理参考 dsh-pet：重力积分 + 可见身体贴边 + 法向弹性/切向摩擦 + 高速拆子步。
+                // 旧实现用整窗做边界、无重力、遇边只翻速度，透明边距会让宠物隔空反弹。
+                double airDrag = cfg.GetNumber("throw", "frictionPerSec", 0.35);
+                double restitution = Math.Min(1, Math.Max(0, cfg.GetNumber("throw", "bounce", 0.78)));
+                double groundFriction = Math.Max(0, cfg.GetNumber("throw", "groundFrictionPerSec", 2.5));
+                double gravity = cfg.GetNumber("throw", "gravityPxPerSec2", 1400);
+                bool ceilingBounce = cfg.GetFlag("throw", "ceilingBounce", true);
                 double stopSpeed = cfg.GetNumber("throw", "stopSpeedPxPerSec", 40);
-                pet.VelocityX -= pet.VelocityX * friction * dt;
-                pet.VelocityY -= pet.VelocityY * friction * dt;
-                pet.X += pet.VelocityX * dt;
-                pet.Y += pet.VelocityY * dt;
-                ScreenArea area = ScreenArea.ForPoint(pet.X + pet.Width / 2, pet.Y + pet.Height / 2);
-                if (pet.X < area.Left) { pet.X = area.Left; pet.VelocityX = -pet.VelocityX * bounce; }
-                if (pet.X + pet.Width > area.Right) { pet.X = area.Right - pet.Width; pet.VelocityX = -pet.VelocityX * bounce; }
-                if (pet.Y < area.Top) { pet.Y = area.Top; pet.VelocityY = -pet.VelocityY * bounce; }
-                if (pet.Y + pet.Height > area.Bottom) { pet.Y = area.Bottom - pet.Height; pet.VelocityY = -pet.VelocityY * bounce; }
+
+                // 空气阻尼仍按旧配置键作用在飞行段；贴地滑行交给接触面摩擦。
+                double dragDt = Math.Min(dt, ThrowPhysics.MaxStepDt);
+                pet.VelocityX -= pet.VelocityX * airDrag * dragDt;
+                pet.VelocityY -= pet.VelocityY * airDrag * dragDt;
+
+                Rect hit = pet.HitRect;
+                ScreenArea area = ScreenArea.ForPoint(hit.Left + hit.Width / 2, hit.Top + hit.Height / 2);
+                ThrowBounds bounds = BodyBounds(pet, area);
+                ThrowStepResult step = ThrowPhysics.Frame(pet.X, pet.Y, pet.VelocityX, pet.VelocityY, dt,
+                    bounds, gravity, restitution, groundFriction, ceilingBounce);
+                pet.X = step.X;
+                pet.Y = step.Y;
+                pet.VelocityX = step.VX;
+                pet.VelocityY = step.VY;
+                if (step.Bounced) ApplyEdgeImpact(pet, step, now);
                 if (!pet.IsPetPack) pet.Spin.Angle += pet.VelocityX * dt * 0.06;
                 pet.ApplyPosition();
                 double speedNow = Math.Sqrt(pet.VelocityX * pet.VelocityX + pet.VelocityY * pet.VelocityY);
-                if (speedNow < stopSpeed)
+                bool landed = step.AtRest;
+                // 无重力（旧配置）时保持“扔到哪停哪”；有重力则一定会落地，不在这里提前收尾。
+                if (!landed && gravity <= 0 && step.Contacts.Count == 0 && speedNow < stopSpeed) landed = true;
+                if (landed)
                 {
                     pet.Spin.Angle = 0;
                     pet.SetIdleAfterThrow();   // 扔到哪就停哪
@@ -571,12 +602,62 @@ namespace BalancePet
             return touched;
         }
 
-        /// <summary>碰撞推挤后别把宠物推出屏幕。</summary>
+        private bool AnyDragActive()
+        {
+            for (int i = 0; i < Pets.Count; i++)
+            {
+                if (Pets[i].Mode == "drag") return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 把屏幕工作区换算成“窗口左上角”的可用范围：贴边判定用可见身体（alpha 包围盒），
+        /// 不再用整窗——否则素材自带的透明边距会让宠物在离屏幕边缘还差一截时就反弹。
+        /// </summary>
+        private static ThrowBounds BodyBounds(PetWindow pet, ScreenArea area)
+        {
+            Rect hit = pet.HitRect;
+            return ThrowPhysics.BodyBounds(pet.X, pet.Y, pet.Width, pet.Height,
+                hit.Left, hit.Top, hit.Right, hit.Bottom,
+                area.Left, area.Top, area.Right, area.Bottom);
+        }
+
+        /// <summary>
+        /// 撞到屏幕边缘的反馈：落地按冲击速度做 Q 弹，撞击点在屏幕侧边/天花板/地面喷一点小灰；
+        /// 同一只限流，避免贴着边缘连弹时一直演。
+        /// </summary>
+        private void ApplyEdgeImpact(PetWindow pet, ThrowStepResult step, DateTime now)
+        {
+            if (!step.HasHit || step.Hit.Speed < 220) return;
+            if ((now - pet.LastEdgeImpactAt).TotalSeconds < 0.25) return;
+            pet.LastEdgeImpactAt = now;
+            double dx = 0;
+            double dy = 0;
+            switch (step.Hit.Edge)
+            {
+                case ThrowEdge.Left: dx = -pet.Width * 0.32; break;
+                case ThrowEdge.Right: dx = pet.Width * 0.32; break;
+                case ThrowEdge.Ceiling: dy = -pet.Height * 0.32; break;
+                default: dy = pet.Height * 0.32; break;
+            }
+            pet.PlayFx("puff", 0.3, dx, dy);
+            if (step.Hit.Edge == ThrowEdge.Floor) pet.PlayImpactSquash(step.Hit.Speed);
+            if (step.Hit.Speed >= 700)
+            {
+                pet.SetEmotion("startle", 0.7);
+                if (pet.IsPetPack && pet.HasPackState("bump")) pet.PlayPackOneShot("bump", 0.8);
+            }
+        }
+
+        /// <summary>碰撞推挤后别把宠物推出屏幕：按可见身体夹，透明边距不算。</summary>
         private static void ClampToScreen(PetWindow pet)
         {
-            ScreenArea area = ScreenArea.ForPoint(pet.X + pet.Width / 2, pet.Y + pet.Height / 2);
-            pet.X = Math.Max(area.Left, Math.Min(area.Right - pet.Width, pet.X));
-            pet.Y = Math.Max(area.Top, Math.Min(area.Bottom - pet.Height, pet.Y));
+            Rect hit = pet.HitRect;
+            ScreenArea area = ScreenArea.ForPoint(hit.Left + hit.Width / 2, hit.Top + hit.Height / 2);
+            ThrowBounds bounds = BodyBounds(pet, area);
+            pet.X = Math.Max(bounds.MinX, Math.Min(bounds.MaxX, pet.X));
+            pet.Y = Math.Max(bounds.MinY, Math.Min(bounds.MaxY, pet.Y));
         }
 
         /// <summary>估算一只宠物当前的移动速度（拖拽中的由鼠标决定，碰撞里不推挤它）。</summary>
@@ -1197,6 +1278,47 @@ namespace BalancePet
             ShowBubbleText(pet, "被你摸到害羞了… 亲密度 +1（"
                 + affection.ToString(CultureInfo.InvariantCulture) + "）", 5);
             Log.Write("affection=" + affection.ToString(CultureInfo.InvariantCulture));
+        }
+
+        public bool ManualSleeping
+        {
+            get { return manualSleeping; }
+        }
+
+        /// <summary>快捷面板「睡觉 / 起来」：手动打个盹，不改变设置里的作息与离开自动睡觉。</summary>
+        public void ToggleManualSleep()
+        {
+            manualSleeping = !manualSleeping;
+            foreach (PetWindow pet in Pets)
+            {
+                pet.StopCurrentAction();
+                pet.SetIdle();
+                if (!manualSleeping) pet.SetEmotion("", 0);
+                else pet.SetEmotion("sleepy", 3600);
+            }
+            Log.Write("manual sleep=" + (manualSleeping ? "on" : "off"));
+        }
+
+        /// <summary>回到初始位置：启动时的默认落点（主屏右下角，留一点边距）。</summary>
+        public void SendPetHome(PetWindow pet)
+        {
+            if (pet == null && Pets.Count > 0) pet = Pets[0];
+            if (pet == null) return;
+            if (pet.Minimized) pet.Expand();
+            pet.StopCurrentAction();
+            pet.SetIdle();
+            System.Drawing.Rectangle area = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+            pet.Place(area.Right - pet.Width - 28, area.Bottom - pet.Height - 20);
+        }
+
+        /// <summary>碎碎念一句：本地台词库随机挑一句（dsh-pet 的 whisper 是模型生成，这里按现有台词对齐）。</summary>
+        public void SayQuip(PetWindow pet)
+        {
+            if (pet == null && Pets.Count > 0) pet = Pets[0];
+            if (pet == null) return;
+            string quip = QuipFor(pet.Sleeping || manualSleeping ? "sleep" : "greeting");
+            if (string.IsNullOrEmpty(quip)) return;
+            ShowBubbleText(pet, quip, 6);
         }
 
         private void RecordCheckIn()

@@ -674,7 +674,18 @@ namespace BalancePet
             SetDefault("walk", "marginPx", 12.0);
             SetDefault("walk", "flip", true);
             SetDefault("throw", "frictionPerSec", 0.35);
-            SetDefault("throw", "bounce", 0.55);
+            SetDefault("throw", "bounce", 0.78);             // 碰边恢复系数（参考 dsh-pet）
+            SetDefault("throw", "gravityPxPerSec2", 1400.0); // 抛掷重力：扔出去会划弧落地
+            SetDefault("throw", "groundFrictionPerSec", 2.5); // 接触面切向摩擦（贴地/贴墙滑行）
+            SetDefault("throw", "ceilingBounce", true);      // 撞到屏幕顶部是否反弹
+            if (GetNumberAt("throw.physicsVersion", 1) < 2)
+            {
+                // 旧版默认弹性 0.55 偏“塑料”；手调过（不等于旧默认）的值保持不动。
+                double oldBounce = GetNumberAt("throw.bounce", 0.55);
+                if (Math.Abs(oldBounce - 0.55) < 0.001) SetAt("throw.bounce", 0.78);
+                SetAt("throw.physicsVersion", 2.0);
+                Save();
+            }
             SetDefault("throw", "stopSpeedPxPerSec", 40.0);
             SetDefault("throw", "minSpeedPxPerSec", 900.0);   // 低于这个速度松手 = 放下，不抛出
             SetDefault("throw", "carryFactor", 0.72);        // 撞到别的桌宠时，递出去的动量比例

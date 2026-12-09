@@ -19,12 +19,23 @@ namespace BalancePet
         public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int ATTACH_PARENT_PROCESS = -1;
         public const int WM_NCLBUTTONDOWN = 0x00A1;
+        public const int WM_MOVING = 0x0216;
         public const int HTCAPTION = 2;
         public const int WM_HOTKEY = 0x0312;
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
         public const uint MOD_SHIFT = 0x0004;
         public const uint MOD_WIN = 0x0008;
+
+        /// <summary>WM_MOVING 的 lParam 指向的窗口矩形（屏幕坐标，物理像素）。</summary>
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
 
         [DllImport("user32.dll")]
         public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);

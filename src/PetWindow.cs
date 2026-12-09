@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -59,6 +60,10 @@ namespace BalancePet
         public readonly RotateTransform Spin = new RotateTransform(0);
         public Rect HitBox = new Rect(0, 0, 1, 1); // 可见包围盒（相对窗口 0..1）
         public DateTime LastBumpAt = DateTime.MinValue;
+        public DateTime LastEdgeImpactAt = DateTime.MinValue;   // 撞屏幕边缘的反馈限流
+        private DateTime impactSquashStart = DateTime.MinValue; // 落地 Q 弹的起始时刻
+        private double impactSquashDepth = 1;                   // 落地 Q 弹的压扁程度（1 = 不压）
+        private const double ImpactSquashMs = 220;
         public bool Minimized;
         private Ellipse minimizedBadge;
         private const double MinimizedSize = 64;
@@ -98,18 +103,26 @@ namespace BalancePet
         private DragState drag;
         private bool suppressNextClick;
 
+        private sealed class DragSample
+        {
+            public DateTime At;
+            public double X;
+            public double Y;
+        }
+
         private sealed class DragState
         {
-            public Point Start;
-            public double OriginX;
+            public Point CursorOrigin;       // 按下时的光标屏幕坐标
+            public double OriginX;           // 按下时的窗口位置
             public double OriginY;
-            public double LastX;
-            public double LastY;
-            public DateTime LastAt = DateTime.UtcNow;
-            public double VX;
-            public double VY;
+            public double GrabDx;            // 光标相对窗口左上角的偏移，拖动全程保持
+            public double GrabDy;
+            public double TargetX;           // 弹簧追赶的窗口目标位置
+            public double TargetY;
+            public double SpringVX;          // 弹簧速度（px/s）
+            public double SpringVY;
             public bool Moved;
-            public bool NativeLoop;
+            public readonly List<DragSample> Trail = new List<DragSample>(); // 光标轨迹：估算甩出速度
         }
 
         public PetWindow(Config config)
@@ -143,6 +156,14 @@ namespace BalancePet
             MouseRightButtonUp += OnRightClick;
             MouseWheel += OnWheel;
             LocationChanged += OnLocationChanged;
+            // 捕获意外丢失（切窗口/系统抢占）时收尾，别让桌宠卡在拖动模式。
+            LostMouseCapture += delegate
+            {
+                if (drag == null) return;
+                drag = null;
+                Mode = "idle";
+                SetIdleAfterDrag();
+            };
         }
 
         private void AttachVisual(FrameworkElement element)
@@ -258,6 +279,8 @@ namespace BalancePet
             PetPack pack = PetPack.TryLoad(cfg, role);
             if (pack != null)
             {
+                // 老包没有 sleep 状态：用睡觉类动作补一个，否则睡觉会回落到 idle。
+                pack.EnsureSleepState();
                 try
                 {
                     PackDirector director = new PackDirector(cfg, role, pack);
@@ -400,6 +423,54 @@ namespace BalancePet
                     HitBox.Width * Width,
                     HitBox.Height * Height);
             }
+        }
+
+        /// <summary>
+        /// 落地 Q 弹：冲击越大压得越扁（参考 dsh-pet 的 landingSquash：
+        /// 轻落也从 0.8 起压，重砸压到 0.55）。
+        /// </summary>
+        public void PlayImpactSquash(double impactSpeed)
+        {
+            double t = Math.Min(Math.Max((Math.Abs(impactSpeed) - 300.0) / (1500.0 - 300.0), 0.0), 1.0);
+            impactSquashDepth = Math.Min(0.8, 1.0 - t * (1.0 - 0.55));
+            impactSquashStart = DateTime.UtcNow;
+        }
+
+        /// <summary>推进落地挤压（220ms：先压扁，再回弹过冲一点）。</summary>
+        public void UpdateImpactSquash(DateTime now)
+        {
+            if (impactSquashStart == DateTime.MinValue) return;
+            double u = (now - impactSquashStart).TotalMilliseconds / ImpactSquashMs;
+            if (u >= 1)
+            {
+                ResetImpactSquash();
+                return;
+            }
+            if (u < 0) u = 0;
+            double scale;
+            if (u < 0.45)
+            {
+                double p = u / 0.45;
+                scale = 1.0 - (1.0 - impactSquashDepth) * p * p;
+            }
+            else
+            {
+                double p = (u - 0.45) / 0.55;
+                double c1 = 1.70158;
+                double c3 = c1 + 1.0;
+                double f = 1.0 + c3 * Math.Pow(p - 1.0, 3.0) + c1 * Math.Pow(p - 1.0, 2.0);
+                scale = Math.Min(1.12, impactSquashDepth + (1.0 - impactSquashDepth) * Math.Max(f, 0.0));
+            }
+            Squash.ScaleY = scale;
+            Squash.ScaleX = 1.0 + (1.0 - scale) * 0.45;
+        }
+
+        /// <summary>停止落地挤压并复位（动作动画要接管 Squash 时调用）。</summary>
+        public void ResetImpactSquash()
+        {
+            impactSquashStart = DateTime.MinValue;
+            Squash.ScaleX = 1;
+            Squash.ScaleY = 1;
         }
 
         public bool HasPackState(string state)
@@ -680,8 +751,7 @@ namespace BalancePet
             VelocityX = 0;
             VelocityY = 0;
             Spin.Angle = 0;
-            Squash.ScaleX = 1;
-            Squash.ScaleY = 1;
+            ResetImpactSquash();
             Bob.X = 0;
             Bob.Y = 0;
             if (fx != null) fx.Stop();
@@ -823,9 +893,14 @@ namespace BalancePet
         {
             X = x;
             Y = y;
-            ScreenArea area = ScreenArea.ForPoint(X + Width / 2, Y + Height / 2);
-            X = Math.Max(area.Left, Math.Min(X, area.Right - Width));
-            Y = Math.Max(area.Top, Math.Min(Y, area.Bottom - Height));
+            // 夹取按可见身体：素材透明边距可以伸出屏幕，身体不行。
+            Rect hit = HitRect;
+            ScreenArea area = ScreenArea.ForPoint(hit.Left + hit.Width / 2, hit.Top + hit.Height / 2);
+            ThrowBounds bounds = ThrowPhysics.BodyBounds(X, Y, Width, Height,
+                hit.Left, hit.Top, hit.Right, hit.Bottom,
+                area.Left, area.Top, area.Right, area.Bottom);
+            X = Math.Max(bounds.MinX, Math.Min(bounds.MaxX, X));
+            Y = Math.Max(bounds.MinY, Math.Min(bounds.MaxY, Y));
             ApplyPosition();
         }
 
@@ -881,8 +956,7 @@ namespace BalancePet
             packOverride = "";
             packOverrideUntil = DateTime.MinValue;
             Spin.Angle = 0;
-            Squash.ScaleX = 1;
-            Squash.ScaleY = 1;
+            ResetImpactSquash();
             Bob.X = 0;
             Bob.Y = 0;
             if (fx != null) fx.Stop();
@@ -929,12 +1003,17 @@ namespace BalancePet
         public void StartWalk()
         {
             if (!cfg.GetFlag("walk", "enabled", true)) return;
-            ScreenArea area = ScreenArea.ForPoint(X + Width / 2, Y + Height / 2);
+            Rect hit = HitRect;
+            ScreenArea area = ScreenArea.ForPoint(hit.Left + hit.Width / 2, hit.Top + hit.Height / 2);
+            // 散步留白按可见身体算：透明边距不算距离，身体才贴着留白线走。
             double margin = cfg.GetNumber("walk", "marginPx", 12);
-            double minX = area.Left + margin;
-            double maxX = Math.Max(minX, area.Right - Width - margin);
-            double minY = area.Top + margin;
-            double maxY = Math.Max(minY, area.Bottom - Height - margin);
+            ThrowBounds bounds = ThrowPhysics.BodyBounds(X, Y, Width, Height,
+                hit.Left, hit.Top, hit.Right, hit.Bottom,
+                area.Left, area.Top, area.Right, area.Bottom);
+            double minX = bounds.MinX + margin;
+            double maxX = Math.Max(minX, bounds.MaxX - margin);
+            double minY = bounds.MinY + margin;
+            double maxY = Math.Max(minY, bounds.MaxY - margin);
             walkMinX = minX;
             walkMaxX = maxX;
             walkMinY = minY;
@@ -1127,6 +1206,67 @@ namespace BalancePet
             int extended = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
             extended = extended | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW;
             Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, extended);
+            HwndSource source = HwndSource.FromHwnd(Handle);
+            if (source != null) source.AddHook(WindowProc);
+        }
+
+        /// <summary>
+        /// 拖动时约束窗口位置：WM_MOVING 的 lParam 是系统准备移动到的窗口矩形，
+        /// 改它就能把拖动夹在屏幕内——按可见身体算，透明边距可以伸出屏幕。
+        /// </summary>
+        private IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == Native.WM_MOVING)
+            {
+                ClampMovingRect(lParam);
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+
+        private void ClampMovingRect(IntPtr lParam)
+        {
+            Native.RECT rect = (Native.RECT)Marshal.PtrToStructure(lParam, typeof(Native.RECT));
+            int width = rect.Right - rect.Left;
+            int height = rect.Bottom - rect.Top;
+            if (width <= 0 || height <= 0) return;
+
+            double centerX = (rect.Left + rect.Right) / 2.0;
+            double centerY = (rect.Top + rect.Bottom) / 2.0;
+            ScreenArea area = ScreenArea.ForPoint(centerX, centerY);
+
+            // 最小化时是整个头像圆标可见，没有透明边距可借。
+            double leftInset = 0;
+            double rightInset = 0;
+            double topInset = 0;
+            double bottomInset = 0;
+            if (!Minimized)
+            {
+                Rect hit = HitRect;
+                leftInset = hit.Left - X;
+                rightInset = X + Width - hit.Right;
+                topInset = hit.Top - Y;
+                bottomInset = Y + Height - hit.Bottom;
+            }
+            ThrowBounds bounds = ThrowPhysics.BodyBounds(rect.Left, rect.Top, width, height,
+                rect.Left + leftInset, rect.Top + topInset,
+                rect.Right - rightInset, rect.Bottom - bottomInset,
+                area.Left, area.Top, area.Right, area.Bottom);
+
+            // 越界那一侧还有别的屏幕就放行：多屏拖动能过屏缝，不会被夹在第一块屏边上。
+            bool allowLeft = ScreenArea.HasScreenAt(area.BoundsLeft - 1, centerY);
+            bool allowRight = ScreenArea.HasScreenAt(area.BoundsRight + 1, centerY);
+            bool allowTop = ScreenArea.HasScreenAt(centerX, area.BoundsTop - 1);
+            bool allowBottom = ScreenArea.HasScreenAt(centerX, area.BoundsBottom + 1);
+
+            double x = rect.Left;
+            double y = rect.Top;
+            if (!ThrowPhysics.ClampToBounds(ref x, ref y, bounds, allowLeft, allowRight, allowTop, allowBottom)) return;
+            rect.Left = (int)Math.Round(x);
+            rect.Top = (int)Math.Round(y);
+            rect.Right = rect.Left + width;
+            rect.Bottom = rect.Top + height;
+            Marshal.StructureToPtr(rect, lParam, false);
         }
 
         protected override void OnClosed(EventArgs e)
@@ -1170,52 +1310,94 @@ namespace BalancePet
         private void OnMouseDown(object sender, MouseButtonEventArgs e)
         {
             drag = new DragState();
-            drag.Start = e.GetPosition(this);
+            System.Drawing.Point cursor = System.Windows.Forms.Cursor.Position;
+            drag.CursorOrigin = new Point(cursor.X, cursor.Y);
             drag.OriginX = X;
             drag.OriginY = Y;
-            drag.LastX = X;
-            drag.LastY = Y;
+            drag.GrabDx = cursor.X - X;
+            drag.GrabDy = cursor.Y - Y;
+            drag.TargetX = X;
+            drag.TargetY = Y;
+            drag.Trail.Add(new DragSample { At = DateTime.UtcNow, X = cursor.X, Y = cursor.Y });
             CaptureMouse();
         }
 
         private void OnMouseMove(object sender, MouseEventArgs e)
         {
             if (drag == null) return;
-            Point point = e.GetPosition(this);
-            double dx = point.X - drag.Start.X;
-            double dy = point.Y - drag.Start.Y;
+            System.Drawing.Point cursor = System.Windows.Forms.Cursor.Position;
+            double dx = cursor.X - drag.CursorOrigin.X;
+            double dy = cursor.Y - drag.CursorOrigin.Y;
             // 9px 起步才算拖动：双击时手的轻微抖动不会把点击吞掉。
             if (Math.Abs(dx) > 9 || Math.Abs(dy) > 9) drag.Moved = true;
-            if (!drag.Moved || drag.NativeLoop) return;
+            if (!drag.Moved) return;
 
-            // Hand the move over to the OS once the mouse is clearly dragging. The native
-            // move loop is smooth (no fighting with WPF's own window positioning) and keeps
-            // the pet glued to the cursor; positions are sampled through LocationChanged.
-            drag.NativeLoop = true;
-            drag.LastX = X;
-            drag.LastY = Y;
-            drag.LastAt = DateTime.UtcNow;
+            // 跟手由引擎每帧按弹簧推进（见 UpdateDrag），不走系统移动框——
+            // 「拖动时显示窗口内容」关闭的机器上，系统移动框只剩一个空边框。
             Mode = "drag";
-            Native.ReleaseCapture();
-            Native.SendMessage(Handle, Native.WM_NCLBUTTONDOWN, (IntPtr)Native.HTCAPTION, IntPtr.Zero);
-            FinishDrag(drag);
+            drag.TargetX = cursor.X - drag.GrabDx;
+            drag.TargetY = cursor.Y - drag.GrabDy;
+            DateTime now = DateTime.UtcNow;
+            drag.Trail.Add(new DragSample { At = now, X = cursor.X, Y = cursor.Y });
+            // 轨迹只留最近 400ms，松手时用最后 150ms 估算甩出速度。
+            while (drag.Trail.Count > 2 && (now - drag.Trail[0].At).TotalMilliseconds > 400)
+            {
+                drag.Trail.RemoveAt(0);
+            }
         }
 
+        /// <summary>拖动跟手：弹簧追光标（过阻尼不 overshoot），每帧按可见身体夹在屏幕内。</summary>
+        public void UpdateDrag(double dt)
+        {
+            if (drag == null)
+            {
+                Mode = "idle";
+                return;
+            }
+            double step = Math.Min(Math.Max(dt, 0.001), 1.0 / 30.0);
+            drag.SpringVX = ThrowPhysics.SpringStep(drag.SpringVX, X, drag.TargetX, step);
+            drag.SpringVY = ThrowPhysics.SpringStep(drag.SpringVY, Y, drag.TargetY, step);
+            X += drag.SpringVX * step;
+            Y += drag.SpringVY * step;
+
+            Rect hit = HitRect;
+            ScreenArea area = ScreenArea.ForPoint(hit.Left + hit.Width / 2, hit.Top + hit.Height / 2);
+            double leftInset = 0;
+            double rightInset = 0;
+            double topInset = 0;
+            double bottomInset = 0;
+            if (!Minimized)
+            {
+                leftInset = hit.Left - X;
+                rightInset = X + Width - hit.Right;
+                topInset = hit.Top - Y;
+                bottomInset = Y + Height - hit.Bottom;
+            }
+            ThrowBounds bounds = ThrowPhysics.BodyBounds(X, Y, Width, Height,
+                X + leftInset, Y + topInset, X + Width - rightInset, Y + Height - bottomInset,
+                area.Left, area.Top, area.Right, area.Bottom);
+            // 越界那一侧还有别的屏幕就放行，多屏拖动能过屏缝。
+            bool allowLeft = ScreenArea.HasScreenAt(area.BoundsLeft - 1, hit.Top + hit.Height / 2);
+            bool allowRight = ScreenArea.HasScreenAt(area.BoundsRight + 1, hit.Top + hit.Height / 2);
+            bool allowTop = ScreenArea.HasScreenAt(hit.Left + hit.Width / 2, area.BoundsTop - 1);
+            bool allowBottom = ScreenArea.HasScreenAt(hit.Left + hit.Width / 2, area.BoundsBottom + 1);
+            double x = X;
+            double y = Y;
+            if (ThrowPhysics.ClampToBounds(ref x, ref y, bounds, allowLeft, allowRight, allowTop, allowBottom))
+            {
+                // 撞到屏幕边缘时把顶着边界的那一维弹簧速度吃掉，避免边缘持续加压。
+                if (Math.Abs(x - X) > 0.001) drag.SpringVX = 0;
+                if (Math.Abs(y - Y) > 0.001) drag.SpringVY = 0;
+                X = x;
+                Y = y;
+            }
+            ApplyPosition();
+        }
+
+        /// <summary>桌宠移动时通知引擎：快捷面板收起、气泡重新定位。</summary>
         private void OnLocationChanged(object sender, EventArgs e)
         {
-            if (drag == null || !drag.NativeLoop) return;
-            X = Left;
-            Y = Top;
-            DateTime now = DateTime.UtcNow;
-            double span = (now - drag.LastAt).TotalSeconds;
-            if (span > 0.02)
-            {
-                drag.VX = (X - drag.LastX) / span * 0.6 + drag.VX * 0.4;
-                drag.VY = (Y - drag.LastY) / span * 0.6 + drag.VY * 0.4;
-                drag.LastX = X;
-                drag.LastY = Y;
-                drag.LastAt = now;
-            }
+            if (drag == null) return;
             EventHandler handler = Moved;
             if (handler != null) handler(this, EventArgs.Empty);
         }
@@ -1223,14 +1405,17 @@ namespace BalancePet
         private void OnMouseUp(object sender, MouseButtonEventArgs e)
         {
             if (drag == null) return;
+            DragState state = drag;
+            drag = null;   // 先清掉：ReleaseMouseCapture 触发的 LostMouseCapture 不再重复收尾
             ReleaseMouseCapture();
-            FinishDrag(drag);
+            FinishDrag(state);
         }
 
         private void FinishDrag(DragState state)
         {
             drag = null;
-            double moved = Math.Abs(X - state.OriginX) + Math.Abs(Y - state.OriginY);
+            System.Drawing.Point cursor = System.Windows.Forms.Cursor.Position;
+            double moved = Math.Abs(cursor.X - state.CursorOrigin.X) + Math.Abs(cursor.Y - state.CursorOrigin.Y);
             if (Minimized)
             {
                 Mode = "idle";
@@ -1264,19 +1449,50 @@ namespace BalancePet
                 if (handler != null) handler(this, EventArgs.Empty);
                 return;
             }
-            double speed = Math.Sqrt(state.VX * state.VX + state.VY * state.VY);
+            double vx;
+            double vy;
+            double speed;
+            bool fling = EstimateReleaseVelocity(state, out vx, out vy, out speed);
             // 抛出要"又快又远"才算：慢速松手只是放下，避免拖出来时误触发抛出。
             double throwSpeed = cfg.GetNumber("throw", "minSpeedPxPerSec", 900);
             if (throwSpeed <= 0) throwSpeed = double.MaxValue;   // 配 0 = 关闭抛出
-            double travel = Math.Abs(X - state.OriginX) + Math.Abs(Y - state.OriginY);
-            if (travel > 90 && speed > throwSpeed)
+            if (moved > 90 && fling && speed > throwSpeed)
             {
-                VelocityX = Math.Max(-2400, Math.Min(2400, state.VX));
-                VelocityY = Math.Max(-2400, Math.Min(2400, state.VY));
+                VelocityX = ClampThrow(vx);
+                VelocityY = ClampThrow(vy);
                 Mode = "thrown";
                 return;
             }
             SetIdleAfterDrag();
+        }
+
+        /// <summary>
+        /// 松手前 150ms 的光标速度：松手前已经停顿超过 150ms 视为温柔放下，不抛。
+        /// 用光标而不是窗口位移——弹簧跟手时窗口总是慢半拍，按窗口速度会低估甩出的力度。
+        /// </summary>
+        private static bool EstimateReleaseVelocity(DragState state, out double vx, out double vy, out double speed)
+        {
+            vx = 0;
+            vy = 0;
+            speed = 0;
+            if (state.Trail.Count < 2) return false;
+            DateTime now = DateTime.UtcNow;
+            DragSample last = state.Trail[state.Trail.Count - 1];
+            if ((now - last.At).TotalMilliseconds > 150) return false;
+            int first = state.Trail.Count - 1;
+            while (first > 0 && (now - state.Trail[first - 1].At).TotalMilliseconds <= 150) first--;
+            DragSample start = state.Trail[first];
+            double span = (last.At - start.At).TotalMilliseconds;
+            if (span < 20) return false;
+            vx = (last.X - start.X) / span * 1000.0;
+            vy = (last.Y - start.Y) / span * 1000.0;
+            speed = Math.Sqrt(vx * vx + vy * vy);
+            return speed > 0;
+        }
+
+        private static double ClampThrow(double value)
+        {
+            return Math.Max(-2400, Math.Min(2400, value));
         }
 
         private void OnDoubleClick(object sender, MouseButtonEventArgs e)
